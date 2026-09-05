@@ -76,7 +76,8 @@ tc_diloco_config cfg = {
     .outer_optimizer = TC_DILOCO_OUTER_NESTEROV,
     .compress = TC_DILOCO_COMPRESS_TOPK_01PCT,
     .async_overlap = true,           /* immutable snapshot + explicit commit */
-    .tolerate_dropouts = false,      /* recovery is staged work */
+    .tolerate_dropouts = true,       /* survive a preempted rank */
+    .quorum_floor = 0,               /* 0 = anchor plus one */
 };
 tc_diloco_ctx* d = NULL;
 tc_diloco_init(cross_site, &cfg, &d);
@@ -169,9 +170,13 @@ and an injected Gloo peer loss.
 
 `TC_CAPABILITY_DILOCO_CHECKPOINT_RESUME` and
 `TC_CAPABILITY_DILOCO_STATE_ABI_V2` are available when the runtime exposes the
-current v2 checkpoint blob. The blob is deterministic and little-endian. V2
+v2 checkpoint blob. The blob is deterministic and little-endian. V2
 adds an explicit payload size and SHA-256 in a 64-byte header; callers may
-still request byte-identical v1 blobs with the 32-byte header. Both versions
+still request byte-identical v1 blobs with the 32-byte header. **V3 is the
+current version**: it keeps the v2 header shape and appends the
+dropout-tolerant round-membership record to the payload, under the same
+digest. A context without `tolerate_dropouts` still emits byte-identical v1
+and v2 blobs; a context with it refuses them. Both versions
 own only DiLoCo state: anchors, Nesterov/Adam moments, top-k error-feedback
 residuals, counters and metrics, round identity, topology/membership epochs,
 and a READY or FAILED async result. Model parameter bytes remain owned by the
@@ -211,16 +216,129 @@ sparse wire payloads on that transport.
 ## Failure tolerance
 
 Real cross-continent links drop. Tailscale relays through Seattle if a
-direct path can't be negotiated; ISPs reset; mid-step crashes happen.
-Dropout-tolerant rounds are the target policy: a bounded-time round should
-re-form membership, continue with the accepted cohort, and resynchronize a
-returning rank from an authenticated checkpoint and anchor.
+direct path can't be negotiated; ISPs reset; mid-step crashes happen. And a
+spot VM is reclaimed on thirty seconds' notice.
 
-That behavior is not implemented yet. `tolerate_dropouts` is a reserved config
-field and `tc_diloco_init` rejects `true`; current collectives can still block
-or fail when a rank disappears. The campaign requires injected rank-loss,
-rejoin, replay, checkpoint-lineage, and bounded-time evidence before the flag
-is accepted as functional.
+### Why it had to change
+
+Until now a rank that disappeared failed the outer step for everyone. The
+round returned FAILED, nothing committed, and the cohort resumed from the
+last checkpoint under a new membership epoch. That is a correct answer, and
+it is what made **preemptible capacity unusable for training**: spot and
+preemptible instances are roughly a third the on-demand price on GPU and
+TPU alike, so they are the only way the fleet buys three times the hours
+per dollar — but one reclaim anywhere in the cohort threw away every rank's
+work back to the checkpoint. The rational move was to pay the on-demand row,
+which is exactly the wrong outcome.
+
+### What a tolerant round does
+
+Set `tc_diloco_config.tolerate_dropouts = true`. It requires
+`async_overlap`, a `TC_DIST_GLOO` transport, and a world of at most 64
+ranks (membership is a 64-bit mask).
+
+The anchor, rank 0, is the reduction root — a star, not a ring, which the
+topology already implies since the anchor holds checkpoint authority. Each
+rank submits its round id, parameter sequence, inner-step count and
+compressed delta. The anchor reads every member it still believes in, and a
+read that fails removes that rank from the membership rather than failing
+the call. It always drains every remaining member before deciding anything:
+a peer blocked writing a payload nobody is reading cannot be told to stop.
+
+Then one of three answers:
+
+| Answer | When | Effect |
+|---|---|---|
+| RESULT | membership held | the weighted sum and its weight total go back to every member |
+| RESTART | membership shrank | `topology_epoch` increments and the survivors recompute the round from parameter zero |
+| QUORUM | survivors below the floor | nobody moves their weights; the round fails with `TC_ERR_QUORUM` |
+
+Recomputing the whole attempt is what keeps the arithmetic honest. Every
+parameter in a committed round was averaged over exactly the same set of
+ranks, and whatever the lost rank contributed before it went is discarded
+along with the attempt that saw it. Each attempt restarts from a fresh copy
+of the launch-time parameters, so top-k error feedback is never
+double-counted across attempts.
+
+### The weighting rule
+
+The outer step averages whatever arrived, weighted by how much inner work
+each contributor actually did:
+
+```
+Δ̄θ  =  ( Σ_{i ∈ arrived}  k_i · Δθ_i )  /  ( Σ_{i ∈ arrived}  k_i )
+```
+
+`k_i` is rank *i*'s inner-step count for that round — the number of
+`tc_diloco_step` calls it made since its last outer step, floored at 1. The
+anchor accumulates `k_i · Δθ_i` in ascending rank order and scales once by
+the reciprocal of the weight total; peers receive the unscaled sum and the
+total and perform the same division, so every survivor lands on
+bit-identical weights.
+
+With equal inner steps this is the plain average, so a full-membership
+round is byte for byte what it always was. Unequal counts are the point:
+a rank that ran 700 inner steps before the round should not carry the same
+weight as one that ran 100.
+
+### The quorum floor
+
+A nearly empty cohort must not move the global weights. The floor is
+counted **including the anchor** and defaults to
+`TC_DILOCO_QUORUM_FLOOR_DEFAULT`, which is 2 — the anchor plus one. Set
+`cfg.quorum_floor` to override it; 0 selects the default and the value is
+clamped to the world size. Below the floor the round fails with
+`TC_ERR_QUORUM`, `outer_steps_completed` does not move, and live parameters
+are untouched.
+
+### The rejoin rule
+
+Dropout tolerance does not loosen frozen membership. A rank that loses the
+group gets `TC_ERR_MEMBERSHIP_LOST` from its round, keeps its live
+parameters, and reports `true` from `tc_diloco_membership_lost`. It must
+**discard the inner work it has in flight and rejoin only at the next
+checkpoint boundary**, when the coordinator has checkpointed and
+incremented `membership_epoch`. Nothing it computed after the split can
+enter the weights. A dropped rank's partial delta is never used, the
+anchor's checkpoint authority is unchanged, and no burst rank ever writes a
+checkpoint.
+
+### Reading what a round did
+
+```c
+tc_diloco_round_membership round;
+tc_diloco_round_membership_get(d, &round, sizeof(round));
+/* round.arrived_ranks, round.dropped_ranks, round.arrived_mask,
+ * round.dropped_mask, round.quorum, round.topology_epoch,
+ * round.inner_step_weight_total, round.outcome, round.membership_lost */
+```
+
+This record is checkpoint state, not just a runtime readout: it lives in the
+state ABI v3 payload and is covered by that payload's SHA-256. A context
+with `tolerate_dropouts` refuses to emit v1 or v2 blobs, because neither can
+carry the record and a checkpoint that silently loses which ranks the last
+outer step averaged is worse than no checkpoint.
+
+### Evidence
+
+`tests/test_diloco_dropout_tolerance_fork.c` runs three ranks over loopback
+GLOO and preempts one after it has submitted. It asserts that the committed
+global equals the inner-step-weighted average over the two deltas that
+arrived — computed independently in the test and compared bit for bit,
+under both the dense and the top-k sparse compression path — that
+arrived/dropped/quorum/topology_epoch are recorded, that
+`outer_steps_completed` moves exactly once, that the surviving peer agrees
+with the anchor, and that the dropped rank's delta is nowhere in the
+result. A fourth case drives the cohort under the quorum floor and asserts
+no commit. With the flag off, `tests/test_diloco_async_failure_fork.c` and
+the `intolerant` case still prove the loss is observable and terminal.
+
+Bounded-time rounds are partly covered: the anchor applies an idle read
+deadline per member, 120 s by default, tunable with
+`TC_DILOCO_ROUND_IDLE_TIMEOUT_SEC` (0 disables it). The clock is per read
+syscall, so a slow but live WAN peer keeps resetting it and only a genuinely
+silent rank is declared gone. Rejoin-and-replay soak evidence over a real
+WAN remains staged work.
 
 ## Position in the distributed stack
 
@@ -268,5 +386,7 @@ on the dist_ctx the user provided.
 `lib/distributed/diloco.cpp` implements the local single-rank path plus
 dense and sparse TOPK multi-rank outer steps over `TC_DIST_GLOO`.
 Sparse TOPK uses `(idx, fp16)` payloads through the
-internal GLOO sparse all-reduce hook. Dropout-tolerant WAN recovery and
-broader WAN soak remain staged work. See [ROADMAP.md](../ROADMAP.md).
+internal GLOO sparse all-reduce hook, and `tc_gloo_diloco_elastic_step`
+beside it carries the dropout-tolerant star reduction. Rejoin-and-replay
+soak over a real WAN remains staged work. See
+[ROADMAP.md](../ROADMAP.md).
