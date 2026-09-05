@@ -261,7 +261,7 @@ def _run_diloco_state_contract_check(ctx):
     build_caps_ok = (
         build_caps.abi_version == tc.TC_DILOCO_CAPABILITIES_ABI_VERSION_CURRENT and
         build_caps.state_abi_version_min == tc.TC_DILOCO_STATE_ABI_VERSION_1 and
-        build_caps.state_abi_version_max == tc.TC_DILOCO_STATE_ABI_VERSION_2 and
+        build_caps.state_abi_version_max == tc.TC_DILOCO_STATE_ABI_VERSION_3 and
         build_caps.state_abi_version_current == tc.TC_DILOCO_STATE_ABI_VERSION_CURRENT and
         build_caps.state_header_size == tc.TC_DILOCO_STATE_V2_HEADER_SIZE and
         build_caps.state_payload_digest_bytes == tc.TC_DILOCO_STATE_V2_DIGEST_BYTES and
@@ -273,18 +273,23 @@ def _run_diloco_state_contract_check(ctx):
     with tc.DistContext(ctx) as dist:
         with tc.DiLoCoContext(dist) as source, tc.DiLoCoContext(dist) as restored:
             bound_caps = source.capabilities()
-            v2 = source.serialize_state()
+            v3 = source.serialize_state()
+            v2 = source.serialize_state(tc.TC_DILOCO_STATE_ABI_VERSION_2)
             v1 = source.serialize_state(tc.TC_DILOCO_STATE_ABI_VERSION_1)
-            restored.deserialize_state(v2)
+            restored.deserialize_state(v3)
+            restored.deserialize_state(v2, tc.TC_DILOCO_STATE_ABI_VERSION_2)
             restored.deserialize_state(v1, tc.TC_DILOCO_STATE_ABI_VERSION_1)
             return (
                 build_caps_ok and
-                bound_caps.state_abi_version_current == tc.TC_DILOCO_STATE_ABI_VERSION_2 and
+                bound_caps.state_abi_version_current == tc.TC_DILOCO_STATE_ABI_VERSION_3 and
+                v3[:8] == b"TCDLSTA3" and
                 v2[:8] == b"TCDLSTA2" and
                 v1[:8] == b"TCDLSTA1" and
                 len(v2) - len(v1) == (
                     tc.TC_DILOCO_STATE_V2_HEADER_SIZE -
-                    tc.TC_DILOCO_STATE_V1_HEADER_SIZE)
+                    tc.TC_DILOCO_STATE_V1_HEADER_SIZE) and
+                # v3 carries the round-membership record v2 cannot express.
+                len(v3) > len(v2)
             )
 
 

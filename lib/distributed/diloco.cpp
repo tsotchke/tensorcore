@@ -211,6 +211,24 @@ struct tc_diloco_ctx {
     uint64_t                   topology_epoch = 0;
     uint64_t                   membership_epoch = 0;
 
+    /* Dropout tolerance. member_mask is the membership the next round starts
+     * from; every re-form clears the lost peers' bits and increments
+     * topology_epoch. The round_* fields are the record of the last round,
+     * written by the worker under outer_mutex and serialized in state v3. */
+    uint64_t                   member_mask = 0;
+    uint64_t                   pending_weight = 0;
+    uint64_t                   round_id_record = 0;
+    uint64_t                   round_arrived_mask = 0;
+    uint64_t                   round_dropped_mask = 0;
+    uint64_t                   round_topology_epoch = 0;
+    uint64_t                   round_weight_total = 0;
+    uint32_t                   round_world_size = 0;
+    uint32_t                   round_arrived_ranks = 0;
+    uint32_t                   round_dropped_ranks = 0;
+    uint32_t                   round_quorum = 0;
+    uint32_t                   round_outcome = (uint32_t)TC_DILOCO_ROUND_COMPLETE;
+    uint32_t                   round_membership_lost = 0;
+
     ~tc_diloco_ctx() {
         if (outer_thread.joinable()) outer_thread.join();
     }
@@ -226,8 +244,13 @@ namespace {
  * v1 and a v2 blob written from the same state have identical payload bytes. */
 constexpr uint8_t kStateMagicV1[8] = {'T', 'C', 'D', 'L', 'S', 'T', 'A', '1'};
 constexpr uint8_t kStateMagicV2[8] = {'T', 'C', 'D', 'L', 'S', 'T', 'A', '2'};
+constexpr uint8_t kStateMagicV3[8] = {'T', 'C', 'D', 'L', 'S', 'T', 'A', '3'};
 constexpr uint32_t kStateHeaderSizeV1 = TC_DILOCO_STATE_V1_HEADER_SIZE;
 constexpr uint32_t kStateHeaderSizeV2 = TC_DILOCO_STATE_V2_HEADER_SIZE;
+constexpr uint32_t kStateHeaderSizeV3 = TC_DILOCO_STATE_V3_HEADER_SIZE;
+/* v3 appends this many bytes of round-membership record to the shared
+ * payload: seven u32 plus one reserved u32, then five u64. */
+constexpr size_t kStateV3MembershipBytes = 8 * 4 + 5 * 8;
 constexpr size_t kStateDigestBytes = TC_DILOCO_STATE_V2_DIGEST_BYTES;
 constexpr size_t kStateTotalSizeOffset = 16;       /* both versions */
 constexpr size_t kStateV1ChecksumOffset = 24;
@@ -257,12 +280,19 @@ static_assert(sizeof(kStateMagicV1) == sizeof(kStateMagicV2),
 
 bool state_version_supported(uint32_t version) {
     return version == TC_DILOCO_STATE_ABI_VERSION_1 ||
-           version == TC_DILOCO_STATE_ABI_VERSION_2;
+           version == TC_DILOCO_STATE_ABI_VERSION_2 ||
+           version == TC_DILOCO_STATE_ABI_VERSION_3;
+}
+
+/* v2 and v3 share the wider header; only the payload tail differs. */
+bool state_version_has_digest(uint32_t version) {
+    return version == TC_DILOCO_STATE_ABI_VERSION_2 ||
+           version == TC_DILOCO_STATE_ABI_VERSION_3;
 }
 
 uint32_t state_header_size(uint32_t version) {
-    return version == TC_DILOCO_STATE_ABI_VERSION_2 ? kStateHeaderSizeV2
-                                                    : kStateHeaderSizeV1;
+    return state_version_has_digest(version) ? kStateHeaderSizeV2
+                                             : kStateHeaderSizeV1;
 }
 
 /* SHA-256 over the serialized payload. This is an integrity check on a
@@ -579,6 +609,21 @@ struct SerializedState {
     uint64_t pending_seconds = 0;
     uint64_t pending_bytes = 0;
     std::vector<SerializedParameter> params;
+
+    /* v3 only; zero for v1/v2 blobs. */
+    uint32_t abi_version = 0;
+    uint32_t quorum_floor = 0;
+    uint32_t round_outcome = 0;
+    uint32_t round_world_size = 0;
+    uint32_t round_arrived_ranks = 0;
+    uint32_t round_dropped_ranks = 0;
+    uint32_t round_quorum = 0;
+    uint32_t round_membership_lost = 0;
+    uint64_t round_id_record = 0;
+    uint64_t round_arrived_mask = 0;
+    uint64_t round_dropped_mask = 0;
+    uint64_t round_topology_epoch = 0;
+    uint64_t round_weight_total = 0;
 };
 
 bool valid_optimizer_state_size(const Parameter& p) {
@@ -613,6 +658,7 @@ bool add_checkpoint_vector_size(size_t& total,
 }
 
 tc_status_t state_payload_size_locked(const tc_diloco_ctx* d,
+                                      uint32_t version,
                                       size_t& out_size) {
     if (d->outer_state == TC_DILOCO_ASYNC_RUNNING) return TC_ERR_BUSY;
     if (d->inner_steps_since_outer < 0) return TC_ERR_INTERNAL;
@@ -643,8 +689,13 @@ tc_status_t state_payload_size_locked(const tc_diloco_ctx* d,
         return TC_ERR_INTERNAL;
     }
 
-    /* Fixed config/identity/counter/state prefix, header excluded. */
+    /* Fixed config/identity/counter/state prefix, header excluded. v3
+     * appends the round-membership record after the parameters. */
     size_t size = kStatePayloadPrefixSize;
+    if (version == TC_DILOCO_STATE_ABI_VERSION_3 &&
+        !add_checkpoint_size(size, kStateV3MembershipBytes)) {
+        return TC_ERR_INTERNAL;
+    }
     static const std::vector<float> empty;
     for (size_t i = 0; i < d->params.size(); ++i) {
         const Parameter& p = d->params[i];
@@ -680,12 +731,20 @@ tc_status_t state_payload_size_locked(const tc_diloco_ctx* d,
 }
 
 /* Total blob size for a requested wire version. */
+/* A dropout-tolerant context owns a round-membership record that only v3 can
+ * carry. Refuse the older versions instead of writing a checkpoint that
+ * silently loses which ranks the last outer step actually averaged. */
+bool state_version_can_express(const tc_diloco_ctx* d, uint32_t version) {
+    return version == TC_DILOCO_STATE_ABI_VERSION_3 || !d->cfg.tolerate_dropouts;
+}
+
 tc_status_t state_blob_size_locked(const tc_diloco_ctx* d,
                                    uint32_t version,
                                    size_t& out_size) {
     if (!state_version_supported(version)) return TC_ERR_ABI_MISMATCH;
+    if (!state_version_can_express(d, version)) return TC_ERR_ABI_MISMATCH;
     size_t payload_size = 0;
-    const tc_status_t status = state_payload_size_locked(d, payload_size);
+    const tc_status_t status = state_payload_size_locked(d, version, payload_size);
     if (status != TC_OK) return status;
     const size_t header_size = state_header_size(version);
     if (payload_size > std::numeric_limits<size_t>::max() - header_size) {
@@ -701,8 +760,10 @@ tc_status_t write_state_blob_locked(const tc_diloco_ctx* d,
                                     size_t out_size,
                                     size_t& out_written) {
     if (!state_version_supported(version)) return TC_ERR_ABI_MISMATCH;
+    if (!state_version_can_express(d, version)) return TC_ERR_ABI_MISMATCH;
     size_t payload_size = 0;
-    const tc_status_t size_status = state_payload_size_locked(d, payload_size);
+    const tc_status_t size_status =
+        state_payload_size_locked(d, version, payload_size);
     if (size_status != TC_OK) return size_status;
     const size_t header_size = state_header_size(version);
     if (payload_size > std::numeric_limits<size_t>::max() - header_size) {
@@ -712,11 +773,12 @@ tc_status_t write_state_blob_locked(const tc_diloco_ctx* d,
     if (!out_data || out_size < required_size) return TC_ERR_INVALID_ARG;
 
     StateWriter writer(out_data, out_size);
-    if (version == TC_DILOCO_STATE_ABI_VERSION_2) {
+    if (state_version_has_digest(version)) {
         static const uint8_t zero_digest[kStateDigestBytes] = {0};
-        writer.raw(kStateMagicV2, sizeof(kStateMagicV2));
-        writer.u32(TC_DILOCO_STATE_ABI_VERSION_2);
-        writer.u32(kStateHeaderSizeV2);
+        const bool v3 = version == TC_DILOCO_STATE_ABI_VERSION_3;
+        writer.raw(v3 ? kStateMagicV3 : kStateMagicV2, sizeof(kStateMagicV2));
+        writer.u32(version);
+        writer.u32(v3 ? kStateHeaderSizeV3 : kStateHeaderSizeV2);
         writer.u64(0); /* total size, patched below */
         writer.u64((uint64_t)payload_size);
         writer.raw(zero_digest, sizeof(zero_digest)); /* patched below */
@@ -779,10 +841,26 @@ tc_status_t write_state_blob_locked(const tc_diloco_ctx* d,
         }
     }
 
+    if (version == TC_DILOCO_STATE_ABI_VERSION_3) {
+        writer.u32((uint32_t)(d->cfg.quorum_floor > 0 ? d->cfg.quorum_floor : 0));
+        writer.u32(d->round_outcome);
+        writer.u32(d->round_world_size);
+        writer.u32(d->round_arrived_ranks);
+        writer.u32(d->round_dropped_ranks);
+        writer.u32(d->round_quorum);
+        writer.u32(d->round_membership_lost);
+        writer.u32(0u); /* reserved */
+        writer.u64(d->round_id_record);
+        writer.u64(d->round_arrived_mask);
+        writer.u64(d->round_dropped_mask);
+        writer.u64(d->round_topology_epoch);
+        writer.u64(d->round_weight_total);
+    }
+
     if (!writer.ok() || writer.size() != required_size) return TC_ERR_INTERNAL;
     uint8_t* bytes = static_cast<uint8_t*>(out_data);
     store_u64_le(bytes, kStateTotalSizeOffset, (uint64_t)required_size);
-    if (version == TC_DILOCO_STATE_ABI_VERSION_2) {
+    if (state_version_has_digest(version)) {
         state_payload_digest(bytes + header_size, payload_size,
                              bytes + kStateV2DigestOffset);
     } else {
@@ -807,7 +885,9 @@ tc_status_t read_state_blob(const void* data, size_t data_size,
     const uint8_t* bytes = static_cast<const uint8_t*>(data);
 
     uint32_t blob_version = 0;
-    if (std::memcmp(bytes, kStateMagicV2, sizeof(kStateMagicV2)) == 0) {
+    if (std::memcmp(bytes, kStateMagicV3, sizeof(kStateMagicV3)) == 0) {
+        blob_version = TC_DILOCO_STATE_ABI_VERSION_3;
+    } else if (std::memcmp(bytes, kStateMagicV2, sizeof(kStateMagicV2)) == 0) {
         blob_version = TC_DILOCO_STATE_ABI_VERSION_2;
     } else if (std::memcmp(bytes, kStateMagicV1, sizeof(kStateMagicV1)) == 0) {
         blob_version = TC_DILOCO_STATE_ABI_VERSION_1;
@@ -833,7 +913,7 @@ tc_status_t read_state_blob(const void* data, size_t data_size,
         return TC_ERR_INVALID_ARG;
     }
 
-    if (blob_version == TC_DILOCO_STATE_ABI_VERSION_2) {
+    if (state_version_has_digest(blob_version)) {
         uint64_t declared_payload_size = 0;
         uint8_t declared_digest[kStateDigestBytes]{};
         uint8_t actual_digest[kStateDigestBytes]{};
@@ -855,6 +935,7 @@ tc_status_t read_state_blob(const void* data, size_t data_size,
         }
     }
     out_abi_version = blob_version;
+    state.abi_version = blob_version;
 
     uint64_t param_count = 0;
     if (!reader.u32(state.inner_steps) ||
@@ -903,6 +984,24 @@ tc_status_t read_state_blob(const void* data, size_t data_size,
             return TC_ERR_INVALID_ARG;
         }
     }
+    if (blob_version == TC_DILOCO_STATE_ABI_VERSION_3) {
+        uint32_t reserved0 = 0;
+        if (!reader.u32(state.quorum_floor) ||
+            !reader.u32(state.round_outcome) ||
+            !reader.u32(state.round_world_size) ||
+            !reader.u32(state.round_arrived_ranks) ||
+            !reader.u32(state.round_dropped_ranks) ||
+            !reader.u32(state.round_quorum) ||
+            !reader.u32(state.round_membership_lost) ||
+            !reader.u32(reserved0) || reserved0 != 0 ||
+            !reader.u64(state.round_id_record) ||
+            !reader.u64(state.round_arrived_mask) ||
+            !reader.u64(state.round_dropped_mask) ||
+            !reader.u64(state.round_topology_epoch) ||
+            !reader.u64(state.round_weight_total)) {
+            return TC_ERR_INVALID_ARG;
+        }
+    }
     return reader.at_end() ? TC_OK : TC_ERR_INVALID_ARG;
 }
 
@@ -915,7 +1014,10 @@ bool state_config_matches(const tc_diloco_ctx* d, const SerializedState& s) {
            s.outer_optimizer == (uint32_t)d->cfg.outer_optimizer &&
            s.compress == (uint32_t)d->cfg.compress &&
            s.async_overlap == (d->cfg.async_overlap ? 1u : 0u) &&
-           s.tolerate_dropouts == (d->cfg.tolerate_dropouts ? 1u : 0u);
+           s.tolerate_dropouts == (d->cfg.tolerate_dropouts ? 1u : 0u) &&
+           (s.abi_version != TC_DILOCO_STATE_ABI_VERSION_3 ||
+            s.quorum_floor ==
+                (uint32_t)(d->cfg.quorum_floor > 0 ? d->cfg.quorum_floor : 0));
 }
 
 bool serialized_vector_size_valid(const std::vector<float>& values,
@@ -1708,12 +1810,84 @@ extern "C" tc_status_t tc_diloco_state_deserialize(
         d->outer_status = (tc_status_t)(int32_t)saved.outer_status;
         d->pending_seconds = bits_double(saved.pending_seconds);
         d->pending_bytes = bits_double(saved.pending_bytes);
+        if (saved.abi_version == TC_DILOCO_STATE_ABI_VERSION_3) {
+            d->round_outcome = saved.round_outcome;
+            d->round_world_size = saved.round_world_size;
+            d->round_arrived_ranks = saved.round_arrived_ranks;
+            d->round_dropped_ranks = saved.round_dropped_ranks;
+            d->round_quorum = saved.round_quorum;
+            d->round_membership_lost = saved.round_membership_lost;
+            d->round_id_record = saved.round_id_record;
+            d->round_arrived_mask = saved.round_arrived_mask;
+            d->round_dropped_mask = saved.round_dropped_mask;
+            d->round_topology_epoch = saved.round_topology_epoch;
+            d->round_weight_total = saved.round_weight_total;
+            /* Membership resumes from what the checkpoint says survived, so a
+             * restored anchor does not go looking for a rank it already
+             * dropped. A zero mask (pre-dropout checkpoint) means "everyone". */
+            if (d->cfg.tolerate_dropouts && saved.round_arrived_mask != 0) {
+                d->member_mask = saved.round_arrived_mask;
+            }
+        }
         return TC_OK;
     } catch (const std::bad_alloc&) {
         return TC_ERR_ALLOC;
     } catch (...) {
         return TC_ERR_INTERNAL;
     }
+}
+
+/* The quorum floor actually in force: the configured value, or the anchor
+ * plus one, never more than the world and never less than the anchor alone. */
+static uint32_t diloco_effective_quorum(const tc_diloco_config& cfg, int world) {
+    const int world_size = world > 0 ? world : 1;
+    int floor_value = cfg.quorum_floor > 0 ? cfg.quorum_floor
+                                           : TC_DILOCO_QUORUM_FLOOR_DEFAULT;
+    if (floor_value > world_size) floor_value = world_size;
+    if (floor_value < 1) floor_value = 1;
+    return (uint32_t)floor_value;
+}
+
+extern "C" tc_status_t tc_diloco_round_membership_get(
+    const tc_diloco_ctx* d,
+    tc_diloco_round_membership* out,
+    size_t out_size) {
+    if (!d || !out) return TC_ERR_INVALID_ARG;
+    if (out_size < TC_DILOCO_ROUND_MEMBERSHIP_V1_MIN_SIZE) {
+        return TC_ERR_INVALID_ARG;
+    }
+
+    tc_diloco_round_membership record{};
+    record.struct_size = (uint32_t)sizeof(record);
+    record.abi_version = TC_DILOCO_ROUND_MEMBERSHIP_ABI_VERSION_CURRENT;
+    {
+        std::lock_guard<std::mutex> lk(d->outer_mutex);
+        const int world = d->dist ? tc_dist_world_size(d->dist) : 1;
+        record.round_id = d->round_id_record;
+        record.arrived_mask = d->round_arrived_mask;
+        record.dropped_mask = d->round_dropped_mask;
+        record.world_size = d->round_world_size ? d->round_world_size
+                                                : (uint32_t)world;
+        record.arrived_ranks = d->round_arrived_ranks;
+        record.dropped_ranks = d->round_dropped_ranks;
+        record.quorum = d->round_quorum ? d->round_quorum
+                                        : diloco_effective_quorum(d->cfg, world);
+        record.topology_epoch = d->round_topology_epoch ? d->round_topology_epoch
+                                                        : d->topology_epoch;
+        record.inner_step_weight_total = d->round_weight_total;
+        record.outcome = d->round_outcome;
+        record.membership_lost = d->round_membership_lost;
+    }
+
+    const size_t copy_size = std::min(out_size, sizeof(record));
+    std::memcpy(out, &record, copy_size);
+    return TC_OK;
+}
+
+extern "C" bool tc_diloco_membership_lost(const tc_diloco_ctx* d) {
+    if (!d) return false;
+    std::lock_guard<std::mutex> lk(d->outer_mutex);
+    return d->round_membership_lost != 0;
 }
 
 extern "C" tc_status_t tc_diloco_capability_query(
@@ -1777,7 +1951,7 @@ extern "C" tc_status_t tc_diloco_capability_query(
     capabilities.state_header_size =
         state_header_size(TC_DILOCO_STATE_ABI_VERSION_CURRENT);
     capabilities.state_payload_digest_bytes =
-        TC_DILOCO_STATE_ABI_VERSION_CURRENT == TC_DILOCO_STATE_ABI_VERSION_2
+        state_version_has_digest(TC_DILOCO_STATE_ABI_VERSION_CURRENT)
             ? (uint32_t)kStateDigestBytes
             : 0u;
     capabilities.outer_optimizer_supported_mask = optimizers_supported;

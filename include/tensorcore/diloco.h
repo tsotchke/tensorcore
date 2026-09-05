@@ -84,8 +84,27 @@ typedef struct {
     tc_diloco_outer_optimizer_t  outer_optimizer;
     tc_diloco_compress_t         compress;
     bool                         async_overlap;     /* snapshot worker + explicit caller-thread commit */
-    bool                         tolerate_dropouts; /* reserved; recovery is not implemented yet */
+    /* Survive a rank that disappears mid-round instead of failing the outer
+     * step for everyone. Requires async_overlap and a TC_DIST_GLOO transport:
+     * the anchor (rank 0) is the reduction root, re-forms the group without
+     * the lost peer under a new topology epoch, and commits the
+     * inner-step-weighted average of the deltas that arrived. */
+    bool                         tolerate_dropouts;
+    /* Minimum surviving ranks, counted including the anchor, that a
+     * dropout-tolerant round needs before it is allowed to move the weights.
+     * 0 selects the default TC_DILOCO_QUORUM_FLOOR_DEFAULT (anchor plus one).
+     * Ignored unless tolerate_dropouts is true. */
+    int                          quorum_floor;
 } tc_diloco_config;
+
+/* Default quorum floor: the anchor plus one other rank. A round with fewer
+ * survivors refuses to commit rather than let a nearly empty cohort move the
+ * global weights. */
+#define TC_DILOCO_QUORUM_FLOOR_DEFAULT 2
+
+/* Membership masks are 64-bit, so dropout tolerance is limited to this many
+ * ranks. tc_diloco_init rejects tolerate_dropouts above it. */
+#define TC_DILOCO_MAX_TOLERANT_RANKS 64
 
 /* Initialize a DiLoCo context layered on an existing distributed context.
  * The dist_ctx must be cross-site (TC_DIST_GLOO over WAN typically); the
@@ -181,12 +200,24 @@ tc_status_t tc_diloco_async_commit(tc_diloco_ctx* d);
  * same bytes for a given requested version. */
 #define TC_DILOCO_STATE_ABI_VERSION_1 UINT32_C(1)
 #define TC_DILOCO_STATE_ABI_VERSION_2 UINT32_C(2)
+/* Version 3 keeps the v2 header shape (64 bytes, explicit payload size, and a
+ * SHA-256 of the payload) and appends a round-membership block to the payload:
+ * the quorum floor in force, the arrived and dropped rank masks and counts,
+ * the round's topology epoch, the inner-step weight total, the round outcome,
+ * and whether this rank lost the group. Dropout tolerance produces state that
+ * v1 and v2 cannot express, so a context configured with tolerate_dropouts
+ * refuses to emit v1 or v2 rather than write a checkpoint that silently drops
+ * the membership record. A context without tolerate_dropouts still emits
+ * byte-identical v1 and v2 blobs. */
+#define TC_DILOCO_STATE_ABI_VERSION_3 UINT32_C(3)
 #define TC_DILOCO_STATE_ABI_VERSION_MIN TC_DILOCO_STATE_ABI_VERSION_1
-#define TC_DILOCO_STATE_ABI_VERSION_CURRENT TC_DILOCO_STATE_ABI_VERSION_2
+#define TC_DILOCO_STATE_ABI_VERSION_CURRENT TC_DILOCO_STATE_ABI_VERSION_3
 
 #define TC_DILOCO_STATE_V1_HEADER_SIZE UINT32_C(32)
 #define TC_DILOCO_STATE_V2_HEADER_SIZE UINT32_C(64)
+#define TC_DILOCO_STATE_V3_HEADER_SIZE UINT32_C(64)
 #define TC_DILOCO_STATE_V2_DIGEST_BYTES UINT32_C(32)
+#define TC_DILOCO_STATE_V3_DIGEST_BYTES UINT32_C(32)
 
 /* Bind checkpoint state to the caller's authoritative topology epochs. Epochs
  * may be set only while the context is IDLE. A non-zero local epoch must match
@@ -227,6 +258,91 @@ tc_status_t tc_diloco_state_deserialize(tc_diloco_ctx* d,
                                         uint32_t requested_abi_version,
                                         const void* data,
                                         size_t data_size);
+
+/* ------------------------------------------------------------------------
+ * Dropout-tolerant round membership
+ *
+ * With cfg.tolerate_dropouts, an outer round no longer fails for everyone
+ * when a rank disappears. The anchor re-forms the group without the lost
+ * peer under a new topology epoch and commits the inner-step-weighted
+ * average of the deltas that arrived:
+ *
+ *     Dbar = ( sum over arrived ranks i of  k_i * Dtheta_i ) / ( sum k_i )
+ *
+ * where k_i is rank i's inner-step count for that round. With equal inner
+ * steps this is the plain average, so a full-membership round is unchanged.
+ *
+ * This is the record of what the last round actually did. It is part of the
+ * v3 checkpoint payload and therefore covered by its SHA-256.
+ * ------------------------------------------------------------------------ */
+
+typedef enum {
+    /* Every rank in the round's membership arrived. */
+    TC_DILOCO_ROUND_COMPLETE        = 0,
+    /* At least one rank dropped; the round committed the survivors' average. */
+    TC_DILOCO_ROUND_TOLERATED_DROP  = 1,
+    /* Fewer survivors than the quorum floor; the round refused to commit. */
+    TC_DILOCO_ROUND_QUORUM_LOST     = 2,
+    /* This rank lost the group. Its in-flight inner work is discarded and it
+     * may rejoin only at the next checkpoint boundary. */
+    TC_DILOCO_ROUND_MEMBERSHIP_LOST = 3,
+} tc_diloco_round_outcome_t;
+
+#define TC_DILOCO_ROUND_MEMBERSHIP_ABI_VERSION_1 UINT32_C(1)
+#define TC_DILOCO_ROUND_MEMBERSHIP_ABI_VERSION_CURRENT \
+    TC_DILOCO_ROUND_MEMBERSHIP_ABI_VERSION_1
+
+typedef struct {
+    /* Size of the structure the runtime wrote, not the caller's buffer. */
+    uint32_t struct_size;
+    uint32_t abi_version;
+
+    /* Round this record describes; zero before the first tolerant round. */
+    uint64_t round_id;
+    /* Membership the round started from, and what it ended with. Bit r is
+     * rank r; the anchor is bit 0 and is always in arrived_mask on the
+     * anchor's own record. */
+    uint64_t arrived_mask;
+    uint64_t dropped_mask;
+
+    uint32_t world_size;
+    uint32_t arrived_ranks;
+    uint32_t dropped_ranks;
+    /* The quorum floor in force for this round, counted including the anchor. */
+    uint32_t quorum;
+
+    /* Topology epoch after any re-form. Every re-form increments it. */
+    uint64_t topology_epoch;
+    /* Denominator of the weighted average: sum of the arrived ranks' inner
+     * step counts for this round. */
+    uint64_t inner_step_weight_total;
+
+    uint32_t outcome;         /* tc_diloco_round_outcome_t */
+    /* 1 when this rank lost the group and must rejoin at a checkpoint. */
+    uint32_t membership_lost;
+
+    /* Must be zero. Reserved for append-only ABI growth. */
+    uint64_t reserved[2];
+} tc_diloco_round_membership;
+
+#define TC_DILOCO_ROUND_MEMBERSHIP_V1_MIN_SIZE \
+    (offsetof(tc_diloco_round_membership, membership_lost) + \
+     sizeof(((tc_diloco_round_membership*)0)->membership_lost))
+
+/* Read the last round's membership record. Valid at any time; before the
+ * first tolerant round every field but struct_size, abi_version, world_size
+ * and quorum is zero. out_size may be between
+ * TC_DILOCO_ROUND_MEMBERSHIP_V1_MIN_SIZE and any larger value; the runtime
+ * copies at most sizeof(tc_diloco_round_membership) and leaves a newer
+ * caller's tail untouched. */
+tc_status_t tc_diloco_round_membership_get(const tc_diloco_ctx* d,
+                                           tc_diloco_round_membership* out,
+                                           size_t out_size);
+
+/* True once this rank has lost the group. The caller must discard the inner
+ * work it has in flight and rejoin only at the next checkpoint boundary --
+ * the frozen-membership rule is unchanged by dropout tolerance. */
+bool tc_diloco_membership_lost(const tc_diloco_ctx* d);
 
 /* ------------------------------------------------------------------------
  * Versioned DiLoCo capability query

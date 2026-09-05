@@ -238,8 +238,10 @@ TC_DILOCO_ASYNC_FAILED = 3
 
 TC_DILOCO_STATE_ABI_VERSION_1 = 1
 TC_DILOCO_STATE_ABI_VERSION_2 = 2
+TC_DILOCO_STATE_ABI_VERSION_3 = 3
 TC_DILOCO_STATE_ABI_VERSION_MIN = TC_DILOCO_STATE_ABI_VERSION_1
-TC_DILOCO_STATE_ABI_VERSION_CURRENT = TC_DILOCO_STATE_ABI_VERSION_2
+TC_DILOCO_STATE_ABI_VERSION_CURRENT = TC_DILOCO_STATE_ABI_VERSION_3
+TC_DILOCO_QUORUM_FLOOR_DEFAULT = 2
 TC_DILOCO_STATE_V1_HEADER_SIZE = 32
 TC_DILOCO_STATE_V2_HEADER_SIZE = 64
 TC_DILOCO_STATE_V2_DIGEST_BYTES = 32
@@ -550,6 +552,7 @@ class TCDiLoCoConfig(Structure):
         ("compress", c_int),
         ("async_overlap", c_bool),
         ("tolerate_dropouts", c_bool),
+        ("quorum_floor", c_int),
     ]
 
 
@@ -1949,7 +1952,8 @@ def diloco_config(inner_steps=100, outer_lr=1.0, outer_momentum=0.9,
                   outer_beta2=0.999, outer_eps=1e-8,
                   outer_optimizer=TC_DILOCO_OUTER_NESTEROV,
                   compress=TC_DILOCO_COMPRESS_NONE,
-                  async_overlap=False, tolerate_dropouts=False):
+                  async_overlap=False, tolerate_dropouts=False,
+                  quorum_floor=0):
     """Build a TCDiLoCoConfig from Python values and enum aliases."""
     return TCDiLoCoConfig(
         inner_steps=int(inner_steps),
@@ -1961,6 +1965,7 @@ def diloco_config(inner_steps=100, outer_lr=1.0, outer_momentum=0.9,
         compress=_diloco_compress(compress),
         async_overlap=bool(async_overlap),
         tolerate_dropouts=bool(tolerate_dropouts),
+        quorum_floor=int(quorum_floor),
     )
 
 
