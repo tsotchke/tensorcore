@@ -211,6 +211,19 @@ if(NOT TC_ENABLE_METAL)
         TIMEOUT 60
     )
 
+    # Dropout tolerance: three ranks over loopback GLOO, one preempted after
+    # it has submitted. Proves the anchor commits the inner-step-weighted
+    # average of the deltas that arrived, and that the flag off still fails
+    # the round.
+    add_executable(test_diloco_dropout_tolerance_fork test_diloco_dropout_tolerance_fork.c)
+    target_link_libraries(test_diloco_dropout_tolerance_fork PRIVATE tensorcore)
+    target_include_directories(test_diloco_dropout_tolerance_fork PRIVATE ${CMAKE_SOURCE_DIR}/include)
+    add_test(NAME test_diloco_dropout_tolerance_fork COMMAND test_diloco_dropout_tolerance_fork)
+    set_tests_properties(test_diloco_dropout_tolerance_fork PROPERTIES
+        SKIP_RETURN_CODE 77
+        TIMEOUT 180
+    )
+
     # 4-rank ring all-reduce fork test. Exercises ring topology setup +
     # reduce-scatter + all-gather over loopback (where Tailscale NAT
     # issues don't apply).
@@ -462,6 +475,15 @@ add_test(NAME test_diloco_sparse_fork COMMAND test_diloco_sparse_fork)
 set_tests_properties(test_diloco_sparse_fork PROPERTIES
     SKIP_RETURN_CODE 77
     TIMEOUT 60
+)
+
+add_executable(test_diloco_dropout_tolerance_fork test_diloco_dropout_tolerance_fork.c)
+target_link_libraries(test_diloco_dropout_tolerance_fork PRIVATE tensorcore ${ACCELERATE_FRAMEWORK})
+target_include_directories(test_diloco_dropout_tolerance_fork PRIVATE ${CMAKE_SOURCE_DIR}/include)
+add_test(NAME test_diloco_dropout_tolerance_fork COMMAND test_diloco_dropout_tolerance_fork)
+set_tests_properties(test_diloco_dropout_tolerance_fork PROPERTIES
+    SKIP_RETURN_CODE 77
+    TIMEOUT 180
 )
 
 add_executable(test_gloo_ring_fork test_gloo_ring_fork.c)
