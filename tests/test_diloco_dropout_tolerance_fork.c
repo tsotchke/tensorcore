@@ -231,6 +231,10 @@ typedef enum {
      * wire or about to be, announces that, and then hangs until it is
      * killed. This is the preempted rank. */
     ROLE_DOOMED = 2,
+    /* Runs the outer step against an anchor that has already gone. Checks
+     * that losing the group is reported as such, keeps its own weights,
+     * and counts no outer step. */
+    ROLE_LOSS_OBSERVER = 3,
 } peer_role;
 
 typedef struct {
@@ -327,6 +331,45 @@ static int run_rank(const rank_plan* plan) {
 
     if (!rc && tc_diloco_apply_outer(d) != TC_OK) rc = 1;
 
+    if (!rc && plan->role == ROLE_LOSS_OBSERVER) {
+        /* The anchor is gone. This rank is still running, so the state it
+         * is left in is something a caller has to be able to read. */
+        const tc_status_t background = tc_diloco_async_wait(d);
+        tc_diloco_round_membership membership;
+        memset(&membership, 0, sizeof(membership));
+        if (background != TC_ERR_MEMBERSHIP_LOST) rc = 1;
+        if (!rc && !tc_diloco_membership_lost(d)) rc = 1;
+        if (!rc && tc_diloco_round_membership_get(
+                       d, &membership, sizeof(membership)) != TC_OK) {
+            rc = 1;
+        }
+        if (!rc && (membership.outcome != TC_DILOCO_ROUND_MEMBERSHIP_LOST ||
+                    membership.membership_lost != 1)) {
+            rc = 1;
+        }
+        if (!rc && tc_diloco_outer_steps_completed(d) != 0) rc = 1;
+        /* Its inner work is discarded, not committed: the live parameters
+         * are exactly where the inner loop left them, and only a rejoin at
+         * a checkpoint boundary can move them. */
+        for (size_t p = 0; !rc && p < N_PARAMS; ++p) {
+            for (size_t i = 0; i < N_ELEMS; ++i) {
+                const float want = base[p][i] + delta[p][i];
+                if (memcmp(&values[p][i], &want, sizeof(float)) != 0) {
+                    rc = 1;
+                    break;
+                }
+            }
+        }
+        if (!rc && tc_diloco_async_commit(d) != TC_ERR_MEMBERSHIP_LOST) rc = 1;
+        tc_diloco_finalize(d);
+        for (size_t p = 0; p < N_PARAMS; ++p) {
+            if (theta[p]) tc_buffer_free(ctx, theta[p]);
+        }
+        if (dist) tc_dist_finalize(dist);
+        tc_shutdown(ctx);
+        return rc;
+    }
+
     if (plan->role == ROLE_DOOMED) {
         /* The delta is on the wire, or the worker is about to put it
          * there. Say so, then wait to be preempted. Whatever partial work
@@ -385,9 +428,91 @@ typedef struct {
     int                  doomed_rank;
     /* Rank that leaves cleanly after the rendezvous, or 0 for none. */
     int                  leave_rank;
+    /* When true the anchor itself leaves and a surviving peer reports what
+     * losing the group looks like. Rank 0 is then a forked child too. */
+    bool                 anchor_leaves;
 } scenario;
 
+/* The anchor leaves and a peer is left holding a round nobody will answer.
+ * Rank 0 is a forked child here too, so the driver can order the departure
+ * and still reap both ranks. */
+static int scenario_run_anchor_leaves(const scenario* s) {
+    const int port = reserve_loopback_port();
+    if (port <= 0) {
+        fprintf(stderr, "diloco_dropout[%s]: SKIP: no loopback port\n", s->name);
+        return SKIP_RC;
+    }
+    char url[96];
+    snprintf(url, sizeof(url), "gloo+tcp://127.0.0.1:%d", port);
+
+    int ready_pipe[2];
+    int go_pipe[2][2];
+    if (pipe(ready_pipe) != 0 || pipe(go_pipe[0]) != 0 ||
+        pipe(go_pipe[1]) != 0) {
+        return fail(s->name, "pipe");
+    }
+
+    pid_t ranks[2];
+    for (int r = 0; r < 2; ++r) {
+        const pid_t child = fork();
+        if (child < 0) return fail(s->name, "fork");
+        if (child == 0) {
+            alarm(90);
+            close(ready_pipe[0]);
+            rank_plan plan;
+            memset(&plan, 0, sizeof(plan));
+            plan.url = url;
+            plan.world_size = 2;
+            plan.rank = r;
+            plan.inner_steps = W_PEER;
+            plan.ready_fd = ready_pipe[1];
+            plan.go_fd = go_pipe[r][0];
+            plan.tolerate = true;
+            plan.compress = s->compress;
+            plan.role = (r == 0) ? ROLE_LEAVE : ROLE_LOSS_OBSERVER;
+            _exit(run_rank(&plan) ? 1 : 0);
+        }
+        ranks[r] = child;
+    }
+    close(ready_pipe[1]);
+    close(go_pipe[0][0]);
+    close(go_pipe[1][0]);
+
+    int rc = 0;
+    for (int r = 0; !rc && r < 2; ++r) {
+        char token = 0;
+        if (read(ready_pipe[0], &token, 1) != 1) {
+            rc |= fail(s->name, "rank ready");
+        }
+    }
+    close(ready_pipe[0]);
+
+    /* The anchor goes first and is fully gone before the peer starts its
+     * outer step, so "no answer is coming" is a fact and not a race. */
+    char token = 'G';
+    if (!rc && write(go_pipe[0][1], &token, 1) != 1) {
+        rc |= fail(s->name, "release anchor");
+    }
+    int status = 0;
+    if (!rc && (waitpid(ranks[0], &status, 0) < 0 || !WIFEXITED(status) ||
+                WEXITSTATUS(status) != 0)) {
+        rc |= fail(s->name, "anchor departure");
+    }
+    if (!rc && write(go_pipe[1][1], &token, 1) != 1) {
+        rc |= fail(s->name, "release peer");
+    }
+    if (!rc && (waitpid(ranks[1], &status, 0) < 0 || !WIFEXITED(status))) {
+        rc |= fail(s->name, "peer did not exit");
+    } else if (!rc && WEXITSTATUS(status) != 0) {
+        rc |= fail(s->name, "peer did not report losing the group");
+    }
+    close(go_pipe[0][1]);
+    close(go_pipe[1][1]);
+    return rc ? 1 : 0;
+}
+
 static int scenario_run(const scenario* s) {
+    if (s->anchor_leaves) return scenario_run_anchor_leaves(s);
     const int port = reserve_loopback_port();
     if (port <= 0) {
         fprintf(stderr, "diloco_dropout[%s]: SKIP: no loopback port\n", s->name);
@@ -785,14 +910,17 @@ static int scenario_run(const scenario* s) {
 int main(void) {
     const scenario scenarios[] = {
         /* The old contract, still enforced. */
-        {"intolerant", 2, false, TC_DILOCO_COMPRESS_NONE, 0, 1},
+        {"intolerant", 2, false, TC_DILOCO_COMPRESS_NONE, 0, 1, false},
         /* Three ranks, one preempted, dense deltas. */
-        {"tolerated-dense", 3, true, TC_DILOCO_COMPRESS_NONE, 2, 0},
+        {"tolerated-dense", 3, true, TC_DILOCO_COMPRESS_NONE, 2, 0, false},
         /* Three ranks, one preempted, top-k sparse deltas: the mesh's own
          * compression path. */
-        {"tolerated-topk", 3, true, TC_DILOCO_COMPRESS_TOPK_1PCT, 2, 0},
+        {"tolerated-topk", 3, true, TC_DILOCO_COMPRESS_TOPK_1PCT, 2, 0, false},
         /* Anchor alone, below the quorum floor. */
-        {"below-quorum", 2, true, TC_DILOCO_COMPRESS_NONE, 1, 0},
+        {"below-quorum", 2, true, TC_DILOCO_COMPRESS_NONE, 1, 0, false},
+        /* The other side of a split: a rank that is still running but has
+         * lost the group. */
+        {"membership-lost", 2, true, TC_DILOCO_COMPRESS_NONE, 0, 0, true},
     };
     const size_t scenario_count = sizeof(scenarios) / sizeof(scenarios[0]);
 

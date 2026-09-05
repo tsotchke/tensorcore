@@ -330,8 +330,12 @@ arrived/dropped/quorum/topology_epoch are recorded, that
 `outer_steps_completed` moves exactly once, that the surviving peer agrees
 with the anchor, and that the dropped rank's delta is nowhere in the
 result. A fourth case drives the cohort under the quorum floor and asserts
-no commit. With the flag off, `tests/test_diloco_async_failure_fork.c` and
-the `intolerant` case still prove the loss is observable and terminal.
+no commit, and a fifth takes the anchor away instead, so the *other* side of
+a split -- a rank still running that has lost the group -- is shown keeping
+its weights, counting no outer step, and reporting itself through
+`tc_diloco_membership_lost`. With the flag off,
+`tests/test_diloco_async_failure_fork.c` and the `intolerant` case still
+prove the loss is observable and terminal.
 
 Bounded-time rounds are partly covered: the anchor applies an idle read
 deadline per member, 120 s by default, tunable with
