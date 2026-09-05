@@ -342,8 +342,12 @@ static void test_capability_query(tc_diloco_ctx* bound) {
     expect_true("async overlap and its state are reported",
                 caps.async_overlap_supported == 1 &&
                 caps.async_state_serializable == 1);
-    expect_true("dropout tolerance stays unclaimed",
-                caps.tolerate_dropouts_supported == 0);
+    /* Dropout tolerance is implemented for the async Gloo path: the anchor
+     * re-forms without a lost peer and commits the inner-step-weighted
+     * average of what arrived. tests/test_diloco_dropout_tolerance_fork.c
+     * is the evidence behind this bit. */
+    expect_true("dropout tolerance is claimed",
+                caps.tolerate_dropouts_supported == 1);
 
     expect_true("reserved words are zero",
                 caps.reserved0 == 0 && caps.reserved1 == 0 &&
@@ -547,10 +551,13 @@ static void test_wire_format(tc_context* ctx, tc_dist_ctx* dist) {
     unsigned char* v1 = NULL;
     unsigned char* v2 = NULL;
     unsigned char* v2_again = NULL;
+    unsigned char* v3 = NULL;
+    unsigned char* v3_again = NULL;
     unsigned char* baseline = NULL;
     unsigned char* after = NULL;
     unsigned char* scratch = NULL;
     size_t v1_size = 0, v2_size = 0, v2_again_size = 0;
+    size_t v3_size = 0, v3_again_size = 0;
     size_t baseline_size = 0, after_size = 0;
     uint8_t digest[32];
     size_t i;
@@ -610,6 +617,49 @@ static void test_wire_format(tc_context* ctx, tc_dist_ctx* dist) {
            v2_size - TC_DILOCO_STATE_V2_HEADER_SIZE, digest);
     expect_true("v2 header carries a SHA-256 of its payload",
                 memcmp(v2 + 32, digest, sizeof(digest)) == 0);
+
+    /* Version 3 exists because a dropout-tolerant round owns a membership
+     * record -- arrived and dropped masks, the quorum floor, the topology
+     * epoch the survivors re-formed under, the inner-step weight total --
+     * that v1 and v2 have nowhere to put. It keeps the v2 header shape and
+     * appends that record to the payload, under the same digest. */
+    if (serialize_at(source, TC_DILOCO_STATE_ABI_VERSION_3, &v3, &v3_size) ||
+        serialize_at(source, TC_DILOCO_STATE_ABI_VERSION_3,
+                     &v3_again, &v3_again_size)) {
+        expect_true("v3 serialization", 0);
+        goto cleanup;
+    }
+    expect_true("v3 serialization is deterministic",
+                v3_again_size == v3_size &&
+                memcmp(v3_again, v3, v3_size) == 0);
+    expect_true("v3 header declares magic, version, and sizes",
+                memcmp(v3, "TCDLSTA3", 8) == 0 &&
+                load_u32_le(v3 + 8) == TC_DILOCO_STATE_ABI_VERSION_3 &&
+                load_u32_le(v3 + 12) == TC_DILOCO_STATE_V3_HEADER_SIZE &&
+                load_u64_le(v3 + 16) == (uint64_t)v3_size &&
+                load_u64_le(v3 + 24) ==
+                    (uint64_t)(v3_size - TC_DILOCO_STATE_V3_HEADER_SIZE));
+    expect_true("v3 is the current version",
+                TC_DILOCO_STATE_ABI_VERSION_CURRENT ==
+                    TC_DILOCO_STATE_ABI_VERSION_3);
+    expect_true("v3 payload is the v2 payload plus the membership record",
+                v3_size > v2_size &&
+                memcmp(v3 + TC_DILOCO_STATE_V3_HEADER_SIZE,
+                       v2 + TC_DILOCO_STATE_V2_HEADER_SIZE,
+                       v2_size - TC_DILOCO_STATE_V2_HEADER_SIZE) == 0);
+    sha256(v3 + TC_DILOCO_STATE_V3_HEADER_SIZE,
+           v3_size - TC_DILOCO_STATE_V3_HEADER_SIZE, digest);
+    expect_true("v3 covers the membership record with its SHA-256",
+                memcmp(v3 + 32, digest, sizeof(digest)) == 0);
+    expect_status("a v2-only caller refuses a v3 blob",
+                  tc_diloco_state_deserialize(
+                      target, TC_DILOCO_STATE_ABI_VERSION_2, v3, v3_size),
+                  TC_ERR_ABI_MISMATCH);
+    memcpy(target_values, source_values, N_ELEMS * sizeof(float));
+    expect_status("a v3 caller reads a v3 blob",
+                  tc_diloco_state_deserialize(
+                      target, TC_DILOCO_STATE_ABI_VERSION_3, v3, v3_size),
+                  TC_OK);
 
     /* A v2-capable caller reads the older wire version. */
     memcpy(target_values, source_values, N_ELEMS * sizeof(float));
@@ -754,6 +804,8 @@ cleanup:
     free(scratch);
     free(after);
     free(baseline);
+    free(v3_again);
+    free(v3);
     free(v2_again);
     free(v2);
     free(v1);
