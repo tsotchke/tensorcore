@@ -1752,9 +1752,20 @@ extern "C" TC_GLOO_HIDDEN int tc_gloo_diloco_elastic_step(
         return -1;
     }
 
-    std::vector<std::vector<float>> arrived_values((size_t)world_size);
+    /* Keep each member's payload in the form it arrived in and decode it
+     * once, during accumulation. Holding a decoded dense vector per rank
+     * would cost world_size * 4N bytes at the anchor, which for a top-k
+     * round is three orders of magnitude more than the payloads
+     * themselves. */
+    std::vector<std::vector<uint8_t>> arrived_payload((size_t)world_size);
     std::vector<uint64_t> arrived_weight((size_t)world_size, 0);
     uint64_t surviving_mask = entry_mask;
+
+    /* The largest payload this round could legitimately carry. A member
+     * that announces more than that is not describing this round, and its
+     * length must not become an allocation. */
+    const size_t max_payload_bytes =
+        sparse ? (8u + 8u * n_total) : dense_bytes;
 
     const int idle_timeout_ms = elastic_idle_timeout_ms();
     for (int r = 1; r < world_size; ++r) {
@@ -1780,30 +1791,24 @@ extern "C" TC_GLOO_HIDDEN int tc_gloo_diloco_elastic_step(
              * weights. */
             if (peer_round != round_id || peer_seq != seq ||
                 peer_total != (uint32_t)n_total || peer_weight == 0 ||
+                (size_t)peer_bytes > max_payload_bytes ||
                 ((peer_flags & kElasticFlagSparse) != 0) != (sparse != 0)) {
                 ok = false;
             } else {
-                std::vector<uint8_t> payload(peer_bytes);
+                std::vector<uint8_t> payload((size_t)peer_bytes);
                 if (peer_bytes > 0 &&
                     !read_all(peer_fd, payload.data(), peer_bytes)) {
                     ok = false;
                 } else {
-                    arrived_values[(size_t)r].assign(n_total, 0.0f);
-                    if (!elastic_decode(payload.data(), peer_bytes,
-                                        sparse != 0,
-                                        arrived_values[(size_t)r].data(),
-                                        n_total)) {
-                        ok = false;
-                    } else {
-                        arrived_weight[(size_t)r] = peer_weight;
-                    }
+                    arrived_payload[(size_t)r] = std::move(payload);
+                    arrived_weight[(size_t)r] = peer_weight;
                 }
             }
         }
         if (idle_timeout_ms > 0) socket_clear_auth_timeout(peer_fd);
         if (!ok) {
             surviving_mask &= ~(UINT64_C(1) << r);
-            arrived_values[(size_t)r].clear();
+            arrived_payload[(size_t)r].clear();
             arrived_weight[(size_t)r] = 0;
         }
     }
@@ -1837,13 +1842,38 @@ extern "C" TC_GLOO_HIDDEN int tc_gloo_diloco_elastic_step(
     for (size_t i = 0; i < n_total; ++i) {
         dense_out[i] = (float)weight * own[i];
     }
+    std::vector<float> decoded;
     for (int r = 1; r < world_size; ++r) {
         if ((surviving_mask & (UINT64_C(1) << r)) == 0) continue;
+        const std::vector<uint8_t>& payload = arrived_payload[(size_t)r];
+        decoded.assign(n_total, 0.0f);
+        if (!elastic_decode(payload.data(), payload.size(), sparse != 0,
+                            decoded.data(), n_total)) {
+            /* The bytes arrived but do not decode. Averaging an
+             * unintelligible delta into the weights is worse than losing
+             * the round, so re-form without this rank instead. */
+            surviving_mask &= ~(UINT64_C(1) << r);
+            *inout_topology_epoch += 1;
+            const unsigned left = elastic_popcount(surviving_mask);
+            const bool lost_quorum = left < quorum;
+            uint8_t reply[kElasticReplyBytes];
+            elastic_fill_reply(reply,
+                               lost_quorum ? kElasticStatusQuorum
+                                           : kElasticStatusRestart,
+                               left, surviving_mask, 0, *inout_topology_epoch);
+            for (int peer = 1; peer < world_size; ++peer) {
+                if ((surviving_mask & (UINT64_C(1) << peer)) == 0) continue;
+                if (!elastic_write_all(s->peer_conns[peer], reply,
+                                       sizeof(reply))) {
+                    *out_late_loss_mask |= (UINT64_C(1) << peer);
+                }
+            }
+            *inout_member_mask = surviving_mask;
+            return lost_quorum ? 2 : 1;
+        }
         const float peer_weight = (float)arrived_weight[(size_t)r];
-        const std::vector<float>& values = arrived_values[(size_t)r];
-        if (values.size() != n_total) return -1;
         for (size_t i = 0; i < n_total; ++i) {
-            dense_out[i] += peer_weight * values[i];
+            dense_out[i] += peer_weight * decoded[i];
         }
         weight_total += arrived_weight[(size_t)r];
     }
