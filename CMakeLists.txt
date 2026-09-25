@@ -372,9 +372,17 @@ if(TC_ENABLE_METAL)
 
     set(TC_METALLIB_PATH "${CMAKE_CURRENT_BINARY_DIR}/tensorcore.metallib")
 
+    # Bitwise fixed-order kernels (GeoRefine family): no fast math, no FP
+    # contraction. They share kernels/metal/tc_georefine_common.h with the CPU
+    # reference in lib/ops/attention_decode_ref.c.
+    set(TC_METAL_STRICT_SOURCES
+        ${CMAKE_CURRENT_SOURCE_DIR}/kernels/metal/attention_decode_splitk.metal
+    )
+
     tc_compile_metallib(
         TARGET  tensorcore_metallib
         SOURCES ${TC_METAL_SOURCES}
+        STRICT_SOURCES ${TC_METAL_STRICT_SOURCES}
         OUTPUT  ${TC_METALLIB_PATH}
         STD     ${TC_METAL_STD}
         FLAGS   -gline-tables-only
@@ -424,7 +432,17 @@ set(TC_COMMON_SOURCES
     lib/ops/phase_attention_cpu.cpp
     lib/ops/riemannian_adam_cpu.cpp
     lib/ops/sparse_gemm_cpu.cpp
+    lib/ops/attention_decode_ref.c
 )
+# The bitwise CPU reference must keep every binary32 operation as written:
+# no fast math, no a*b+c contraction (clang contracts by default on arm64).
+if(MSVC)
+    set_source_files_properties(lib/ops/attention_decode_ref.c PROPERTIES
+        COMPILE_OPTIONS "/fp:strict")
+else()
+    set_source_files_properties(lib/ops/attention_decode_ref.c PROPERTIES
+        COMPILE_OPTIONS "-fno-fast-math;-ffp-contract=off")
+endif()
 if(TC_ENABLE_CUDA)
     list(APPEND TC_COMMON_SOURCES lib/cuda/training.cu)
     list(APPEND TC_COMMON_SOURCES lib/cuda/riemannian_adam.cu)
@@ -454,6 +472,7 @@ if(TC_ENABLE_METAL)
         lib/core/buffer_pool.mm
         lib/ops/gemm.mm
         lib/ops/attention.mm
+        lib/ops/attention_decode.mm
         lib/ops/training.mm
         lib/ops/conv.mm
         lib/distributed/distributed.mm
@@ -474,6 +493,7 @@ else()
         lib/ops/gemm_cpu_amx.cpp
         lib/ops/training_cpu.cpp
         lib/ops/attention_cpu.cpp
+        lib/ops/attention_decode_cpu.cpp
         lib/ops/conv2d_cpu.cpp
         lib/ops/quantized_cpu.cpp
         lib/ops/unsupported_cpu.cpp

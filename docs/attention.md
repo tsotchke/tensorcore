@@ -208,6 +208,39 @@ median TFLOPS plus tokens/sec equivalent.
 - Match MFA's (Apple's open metal-flash-attention) numbers at the
   config points where it's tuned.
 
+## Paged split-K decode attention (bitwise) — `attention_decode.h`
+
+`tc_attention_decode_splitk` is the decode-side op of the GeoRefine / MoThRA
+bitwise kernel family: M = 1..8 query rows (a speculative-verify pass) against
+a paged KV cache, bf16 in, binary32 accumulation, one bf16 rounding out. KV is
+bf16 or GGML `block_q8_0` along head_dim (dequantized in registers as
+`bf16_rne(f32(d) * q)`). Head dims 128 and 256, GQA groups up to 16.
+
+The contract is bitwise, not a tolerance:
+
+- keys are cut into fixed splits of `split_tokens` (default 256), a deployment
+  constant that never depends on M or occupancy;
+- each score is a fixed lane walk (8 elements per lane, FMA in element order)
+  then an xor butterfly 16,8,4,2,1; softmax pieces use a fixed-order exp
+  built from FMAs (`kernels/metal/tc_georefine_common.h`);
+- splits are combined in split order; the output is rounded to bf16 once.
+
+The Metal kernel (`kernels/metal/attention_decode_splitk.metal`, compiled with
+`-fno-fast-math -ffp-contract=off` via `STRICT_SOURCES`) and the CPU reference
+`tc_attention_decode_splitk_ref` (`lib/ops/attention_decode_ref.c`) share the
+arithmetic header. On the CPU it models the GPU's binary32 environment: DAZ/FTZ
+in add, sub, mul, fma and divide, canonical NaN, and Apple's fmax. The
+two are bitwise equal. `tests/test_attention_decode_splitk.c` gates: primitive
+conformance (G0), backend == reference (G1), M-invariance (G2), paging and
+stride invariance (G3), an FP64 tolerance report (G4), q8_0 == reference and
+== bf16-on-dequantized-cache (G5), and two negative controls. Set
+`TC_AD_GATE_LEVEL=full` for contexts up to 65536 and `TC_AD_EXTRA_CTX=N` for
+a longer case. `bench/bench_attention_decode_splitk.c` reports time against
+context length.
+
+`TC_AD_RPT` and `TC_AD_HPT` regroup rows and heads per threadgroup, and
+`TC_AD_PROFILE=1` prints GPU times. None of these changes a result bit.
+
 ## Adding a new attention variant
 
 If you want to add a new score modifier (per-query bias matrix, relative

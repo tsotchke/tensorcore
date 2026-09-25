@@ -1,6 +1,7 @@
 set(TC_BENCH
     bench_gemm
     bench_attention
+    bench_attention_decode_splitk
     bench_inference_7b
     bench_remote_tensor
 )
