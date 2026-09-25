@@ -267,6 +267,11 @@ TC_QUANT_Q4_0 = 0
 TC_QUANT_Q8_0 = 1
 TC_KV_BF16 = 0
 TC_KV_Q8_0 = 1
+TC_KV_F16 = 2
+TC_ATTN_IO_BF16 = 0
+TC_ATTN_IO_F32 = 1
+TC_ATTN_SCORE_LANE_PER_KEY = 0
+TC_ATTN_SCORE_XOR_BUTTERFLY = 1
 TC_ATTN_DECODE_MAX_SPLIT_TOKENS = 256
 TC_ATTN_DECODE_MAX_GQA_GROUP = 16
 
@@ -470,6 +475,10 @@ class TCAttentionDecodeDesc(Structure):
         ("kv_block_stride_bytes", c_uint64),
         ("kv_token_stride_bytes", c_uint64),
         ("kv_head_stride_bytes", c_uint64),
+        ("q_format", c_int),
+        ("o_format", c_int),
+        ("score_order", c_int),
+        ("reserved0", c_int32),
     ]
 
 
@@ -728,6 +737,18 @@ if _lib is not None:
         c_void_p, c_void_p, c_void_p, c_void_p
     ]
     _lib.tc_attention_decode_splitk_ref.restype = c_int
+    _lib.tc_attention_decode_splitk_ref_ex.argtypes = [
+        POINTER(TCAttentionDecodeDesc), c_void_p, c_void_p, c_void_p,
+        c_void_p, c_void_p, c_void_p, c_void_p, c_void_p
+    ]
+    _lib.tc_attention_decode_splitk_ref_ex.restype = c_int
+    _lib.tc_attention_decode_splitk_encode.argtypes = [
+        c_void_p, c_void_p, c_void_p, POINTER(TCAttentionDecodeDesc), c_void_p, c_void_p,
+        c_void_p, c_void_p, c_void_p, c_void_p, c_void_p, c_void_p, c_void_p
+    ]
+    _lib.tc_attention_decode_splitk_encode.restype = c_int
+    _lib.tc_buffer_wrap_mtl.argtypes = [c_void_p, c_void_p, POINTER(c_void_p)]
+    _lib.tc_buffer_wrap_mtl.restype = c_int
     _lib.tc_georefine_primitive_probe.argtypes = [
         c_void_p, POINTER(c_float), POINTER(c_float), POINTER(c_float), POINTER(c_float), c_int
     ]
@@ -2311,7 +2332,9 @@ def attention_decode_desc(num_rows, num_q_heads, num_kv_heads, head_dim,
                           block_size, max_blocks_per_seq, max_ctx_len,
                           kv_format=TC_KV_BF16, split_tokens=256,
                           softmax_scale=None, kv_block_stride_bytes=0,
-                          kv_token_stride_bytes=0, kv_head_stride_bytes=0):
+                          kv_token_stride_bytes=0, kv_head_stride_bytes=0,
+                          q_format=TC_ATTN_IO_BF16, o_format=TC_ATTN_IO_BF16,
+                          score_order=TC_ATTN_SCORE_LANE_PER_KEY):
     """Build a tc_attention_decode_desc (see include/tensorcore/attention_decode.h)."""
     if softmax_scale is None:
         softmax_scale = 1.0 / float(head_dim) ** 0.5
@@ -2320,12 +2343,13 @@ def attention_decode_desc(num_rows, num_q_heads, num_kv_heads, head_dim,
         int(block_size), int(max_blocks_per_seq), int(split_tokens),
         int(max_ctx_len), int(kv_format), float(softmax_scale),
         int(kv_block_stride_bytes), int(kv_token_stride_bytes),
-        int(kv_head_stride_bytes))
+        int(kv_head_stride_bytes), int(q_format), int(o_format),
+        int(score_order), 0)
 
 
 def attention_decode_splitk(ctx, desc, Q, K_cache, V_cache, block_table,
                             ctx_lens, O, row_seq=None, workspace=None):
-    """Paged split-K decode attention, bitwise M-invariant (bf16 in/out)."""
+    """Paged split-K decode attention, bitwise M-invariant (formats per desc)."""
     _check(_lib.tc_attention_decode_splitk(
         _as_handle(ctx), byref(desc), _as_handle(Q), _as_handle(K_cache),
         _as_handle(V_cache), _as_handle(block_table), _as_handle(row_seq),

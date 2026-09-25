@@ -113,6 +113,10 @@ int main(void) {
     FIELD(tc_attention_decode_desc, kv_block_stride_bytes);
     FIELD(tc_attention_decode_desc, kv_token_stride_bytes);
     FIELD(tc_attention_decode_desc, kv_head_stride_bytes);
+    FIELD(tc_attention_decode_desc, q_format);
+    FIELD(tc_attention_decode_desc, o_format);
+    FIELD(tc_attention_decode_desc, score_order);
+    FIELD(tc_attention_decode_desc, reserved0);
 
     SIZE(tc_hip_device_info);
     FIELD(tc_hip_device_info, vendor);
@@ -288,7 +292,8 @@ def python_layout() -> dict[str, int]:
             "num_rows", "num_q_heads", "num_kv_heads", "head_dim",
             "block_size", "max_blocks_per_seq", "split_tokens", "max_ctx_len",
             "kv_format", "softmax_scale", "kv_block_stride_bytes",
-            "kv_token_stride_bytes", "kv_head_stride_bytes",
+            "kv_token_stride_bytes", "kv_head_stride_bytes", "q_format",
+            "o_format", "score_order", "reserved0",
         ]),
         "tc_hip_device_info": (tc.TCHipDeviceInfo, [
             "vendor", "device_name", "driver_version", "opencl_version",

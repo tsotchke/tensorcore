@@ -3,9 +3,10 @@
  *
  * This file is the arbiter of the bitwise gates. It performs, for every
  * output element, exactly the binary32 operation sequence of
- * kernels/metal/attention_decode_splitk.metal, including the simdgroup lane
- * walk, the xor butterflies (16,8,4,2,1) and the threadgroup tree used by the
- * combine max. All arithmetic helpers come from the same header the Metal
+ * kernels/metal/attention_decode_splitk.metal: the score order the
+ * descriptor selects (one thread per key, or the legacy lane walk + xor
+ * butterfly), the xor butterflies (16,8,4,2,1) of the split max and sum, and
+ * the threadgroup tree used by the combine max. All arithmetic helpers come from the same header the Metal
  * kernel includes (kernels/metal/tc_georefine_common.h).
  *
  * MUST be compiled with -fno-fast-math -ffp-contract=off (CMakeLists.txt sets
@@ -45,7 +46,7 @@ TC_ATTN_DECODE_INTERNAL int tc_attn_decode_split_tokens(const tc_attention_decod
 
 size_t tc_attention_decode_kv_row_bytes(const tc_attention_decode_desc* d) {
     if (!d || d->head_dim <= 0) return 0;
-    if (d->kv_format == TC_KV_BF16) return (size_t)d->head_dim * 2u;
+    if (d->kv_format == TC_KV_BF16 || d->kv_format == TC_KV_F16) return (size_t)d->head_dim * 2u;
     if (d->kv_format == TC_KV_Q8_0) {
         if (d->head_dim % 32 != 0) return 0;
         return (size_t)(d->head_dim / 32) * 34u;
@@ -65,7 +66,17 @@ TC_ATTN_DECODE_INTERNAL tc_status_t tc_attention_decode_validate_desc(const tc_a
     if (S < 1 || S > TC_ATTN_DECODE_MAX_SPLIT_TOKENS) return TC_ERR_INVALID_ARG;
     if (d->max_ctx_len < 1) return TC_ERR_INVALID_ARG;
     if ((int64_t)d->max_ctx_len > (int64_t)d->max_blocks_per_seq * d->block_size) return TC_ERR_INVALID_ARG;
-    if (d->kv_format != TC_KV_BF16 && d->kv_format != TC_KV_Q8_0) return TC_ERR_UNSUPPORTED_DTYPE;
+    if (d->kv_format != TC_KV_BF16 && d->kv_format != TC_KV_Q8_0 && d->kv_format != TC_KV_F16)
+        return TC_ERR_UNSUPPORTED_DTYPE;
+    if (d->q_format != TC_ATTN_IO_BF16 && d->q_format != TC_ATTN_IO_F32) return TC_ERR_UNSUPPORTED_DTYPE;
+    if (d->o_format != TC_ATTN_IO_BF16 && d->o_format != TC_ATTN_IO_F32) return TC_ERR_UNSUPPORTED_DTYPE;
+    if (d->score_order != TC_ATTN_SCORE_LANE_PER_KEY && d->score_order != TC_ATTN_SCORE_XOR_BUTTERFLY)
+        return TC_ERR_INVALID_ARG;
+    /* the legacy order exists for comparison with the first gates only */
+    if (d->score_order == TC_ATTN_SCORE_XOR_BUTTERFLY &&
+        (d->q_format != TC_ATTN_IO_BF16 || d->kv_format == TC_KV_F16))
+        return TC_ERR_UNSUPPORTED_DTYPE;
+    if (d->reserved0 != 0) return TC_ERR_INVALID_ARG;
     if (tc_attention_decode_kv_row_bytes(d) == 0) return TC_ERR_INVALID_ARG;
     if (!(d->softmax_scale == d->softmax_scale)) return TC_ERR_INVALID_ARG;
     return TC_OK;
@@ -95,6 +106,11 @@ static inline float kv_elem(const uint8_t* row, int i, tc_kv_format_t fmt) {
         memcpy(&b, row + 2 * (size_t)i, 2);
         return tcgr_bf16_to_f32(b);
     }
+    if (fmt == TC_KV_F16) {
+        tcgr_u16 h;
+        memcpy(&h, row + 2 * (size_t)i, 2);
+        return tcgr_half_bits_to_f32(h);
+    }
     const uint8_t* blk = row + (size_t)(i >> 5) * 34u;
     tcgr_u16 dbits;
     memcpy(&dbits, blk, 2);
@@ -110,6 +126,19 @@ tc_status_t tc_attention_decode_splitk_ref(const tc_attention_decode_desc* d,
                                            const int32_t*  row_seq,
                                            const int32_t*  ctx_lens,
                                            uint16_t*       O) {
+    return tc_attention_decode_splitk_ref_ex(d, Q, K_cache, V_cache, block_table, row_seq,
+                                             ctx_lens, NULL, O);
+}
+
+tc_status_t tc_attention_decode_splitk_ref_ex(const tc_attention_decode_desc* d,
+                                              const void*     Q,
+                                              const void*     K_cache,
+                                              const void*     V_cache,
+                                              const int32_t*  block_table,
+                                              const int32_t*  row_seq,
+                                              const int32_t*  ctx_lens,
+                                              const float*    gate,
+                                              void*           O) {
     tc_status_t st = tc_attention_decode_validate_desc(d);
     if (st != TC_OK) return st;
     if (!Q || !K_cache || !V_cache || !block_table || !ctx_lens || !O) return TC_ERR_INVALID_ARG;
@@ -148,8 +177,11 @@ tc_status_t tc_attention_decode_splitk_ref(const tc_attention_decode_desc* d,
         const int ns = (L + S - 1) / S;
         for (int h = 0; h < Hq; ++h) {
             const int g = h / G;
-            const uint16_t* q = Q + ((size_t)m * Hq + h) * (size_t)D;
-            for (int i = 0; i < D; ++i) qf[i] = tcgr_bf16_to_f32(q[i]);
+            const size_t qo = ((size_t)m * Hq + h) * (size_t)D;
+            if (d->q_format == TC_ATTN_IO_F32)
+                memcpy(qf, (const float*)Q + qo, sizeof(float) * (size_t)D);
+            else
+                for (int i = 0; i < D; ++i) qf[i] = tcgr_bf16_to_f32(((const uint16_t*)Q)[qo + (size_t)i]);
 
             for (int s = 0; s < ns; ++s) {
                 const int j0 = s * S;
@@ -162,7 +194,16 @@ tc_status_t tc_attention_decode_splitk_ref(const tc_attention_decode_desc* d,
                     krow[jj] = Kb + off;
                     vrow[jj] = Vb + off;
                 }
-                /* scores: lane walk + butterfly, then * scale */
+                /* scores, certified order: one fma chain over i = 0..D-1 */
+                if (d->score_order == TC_ATTN_SCORE_LANE_PER_KEY)
+                for (int jj = 0; jj < n; ++jj) {
+                    float acc = 0.0f;
+                    for (int i = 0; i < D; ++i)
+                        acc = tcgr_fma(qf[i], kv_elem(krow[jj], i, d->kv_format), acc);
+                    sc[jj] = tcgr_mul(acc, d->softmax_scale);
+                }
+                /* scores, legacy order: lane walk + butterfly, then * scale */
+                else
                 for (int jj = 0; jj < n; ++jj) {
                     float lanes[32];
                     for (int l = 0; l < 32; ++l) {
@@ -215,7 +256,7 @@ tc_status_t tc_attention_decode_splitk_ref(const tc_attention_decode_desc* d,
                 mx = tcgr_fmax(mx, tcgr_ref_butterfly_max(lanes));
             }
             float den = 0.0f;
-            uint16_t* o = O + ((size_t)m * Hq + h) * (size_t)D;
+            const size_t ob = ((size_t)m * Hq + h) * (size_t)D;
             for (int dd = 0; dd < D; ++dd) {
                 float num = 0.0f;
                 den = 0.0f;
@@ -224,7 +265,10 @@ tc_status_t tc_attention_decode_splitk_ref(const tc_attention_decode_desc* d,
                     den = tcgr_fma(e, pl[s], den);
                     num = tcgr_fma(e, pa[(size_t)s * (size_t)D + dd], num);
                 }
-                o[dd] = tcgr_f32_to_bf16_rne(tcgr_div(num, den));
+                float y = tcgr_div(num, den);
+                if (gate) y = tcgr_mul(y, tcgr_sigmoid(gate[ob + (size_t)dd]));
+                if (d->o_format == TC_ATTN_IO_F32) ((float*)O)[ob + (size_t)dd] = y;
+                else ((uint16_t*)O)[ob + (size_t)dd] = tcgr_f32_to_bf16_rne(y);
             }
         }
     }

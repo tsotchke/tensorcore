@@ -173,6 +173,13 @@ TCGR_FN float tcgr_exp(float x) {
     return tcgr_mul(p, scale);
 }
 
+/* Attention output gate, fixed sequence: y * (1 / (1 + exp(-g))).  The
+ * negation is an exact sign flip; exp(-g) = +inf for g < -88 gives a gate of
+ * exactly 0, and g > 86 gives exactly 1. */
+TCGR_FN float tcgr_sigmoid(float g) {
+    return tcgr_div(1.0f, tcgr_add(1.0f, tcgr_exp(-g)));
+}
+
 /* ------------------------------------------------------ butterfly reduce */
 
 #ifdef __METAL_VERSION__

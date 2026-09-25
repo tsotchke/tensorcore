@@ -21,6 +21,12 @@
  * Nothing in either kernel reads M, the other rows, or the grid size except
  * to locate its own data, so every output element's arithmetic is a function
  * of (D, S, L, values) alone. No simdgroup_matrix, no simd_sum, no atomics.
+ *
+ * Score orders (template ORD): 0 = one thread per key, a single fma chain
+ * over the head dimension in element order (the certified order); 1 = the
+ * first order, a 32-lane walk plus xor butterfly (comparison only).
+ * Formats: FMT 0 bf16 / 1 q8_0 / 2 f16 KV; QF 0 bf16 / 1 f32 Q; OF 0 bf16 /
+ * 1 f32 O (combine).
  */
 #include "tc_georefine_common.h"
 
@@ -41,7 +47,7 @@ struct tc_attn_decode_params {
     uint  rpt;         /* rows per threadgroup (grouping only)   */
     uint  hpt;         /* q heads per threadgroup (grouping only) */
     uint  nparts;      /* ceil(G / hpt)                          */
-    uint  pad0;
+    uint  has_gate;    /* combine: multiply by sigmoid(gate)     */
     ulong sblk;        /* byte strides of the paged cache        */
     ulong stok;
     ulong shead;
@@ -72,6 +78,17 @@ inline void tc_ad_load8<1>(device const uchar* row, uint v, thread float* out) {
     for (int e = 0; e < 8; ++e) out[e] = tcgr_q8_0_dequant(dbits, (int)q[e]);
 }
 
+template <>
+inline void tc_ad_load8<2>(device const uchar* row, uint v, thread float* out) {
+    device const ushort4* p = (device const ushort4*)(row + 16u * v);
+    const ushort4 a = p[0];
+    const ushort4 b = p[1];
+    out[0] = tcgr_half_bits_to_f32(a.x); out[1] = tcgr_half_bits_to_f32(a.y);
+    out[2] = tcgr_half_bits_to_f32(a.z); out[3] = tcgr_half_bits_to_f32(a.w);
+    out[4] = tcgr_half_bits_to_f32(b.x); out[5] = tcgr_half_bits_to_f32(b.y);
+    out[6] = tcgr_half_bits_to_f32(b.z); out[7] = tcgr_half_bits_to_f32(b.w);
+}
+
 /* One V element d of one row, as f32. */
 template <int FMT>
 static inline float tc_ad_load1(device const uchar* row, uint d);
@@ -88,11 +105,16 @@ inline float tc_ad_load1<1>(device const uchar* row, uint d) {
     return tcgr_q8_0_dequant(dbits, (int)((device const char*)blk)[2u + (d & 31u)]);
 }
 
+template <>
+inline float tc_ad_load1<2>(device const uchar* row, uint d) {
+    return tcgr_half_bits_to_f32(((device const ushort*)row)[d]);
+}
+
 /* --------------------------------------------------------------- split */
 
-template <int D, int FMT, int GM>
+template <int D, int FMT, int GM, int QF, int ORD>
 kernel void tc_attn_decode_split(
-    device const ushort*  Q          [[buffer(0)]],
+    device const uchar*   Qb         [[buffer(0)]],
     device const uchar*   Kc         [[buffer(1)]],
     device const uchar*   Vc         [[buffer(2)]],
     device const int*     block_tbl  [[buffer(3)]],
@@ -110,7 +132,9 @@ kernel void tc_attn_decode_split(
     constexpr uint NV  = D / 8;
 
     threadgroup float  sc[GM][TC_AD_MAX_S];
-    threadgroup ushort qs[GM][D];
+    /* q staging: bf16 bits (QF 0) or f32 (QF 1); the unused one is 1 x D */
+    threadgroup ushort qs[QF ? 1 : GM][D];
+    threadgroup float  qf[QF ? GM : 1][D];
     threadgroup ulong  rowoff[TC_AD_MAX_S];
     threadgroup float  ms_tg[GM];
     threadgroup float  ls_tg[GM];
@@ -135,9 +159,15 @@ kernel void tc_attn_decode_split(
     device const int* bt = block_tbl + (ulong)seq * (ulong)P.mbps;
 
     threadgroup_barrier(mem_flags::mem_threadgroup);  /* previous row done with qs/sc */
-    /* stage the group's q rows (bf16 bits) and the split's page offsets */
-    device const ushort* qg = Q + ((ulong)m * P.Hq + (ulong)hq0) * (ulong)D;
-    for (uint i = tid; i < G * D; i += D) qs[i / D][i % D] = qg[i];
+    /* stage the group's q rows and the split's page offsets */
+    const ulong qoff = ((ulong)m * P.Hq + (ulong)hq0) * (ulong)D;
+    if (QF == 0) {
+        device const ushort* qg = (device const ushort*)Qb + qoff;
+        for (uint i = tid; i < G * D; i += D) qs[i / D][i % D] = qg[i];
+    } else {
+        device const float* qg = (device const float*)Qb + qoff;
+        for (uint i = tid; i < G * D; i += D) qf[i / D][i % D] = qg[i];
+    }
     for (uint jj = tid; jj < n; jj += D) {
         const uint j = j0 + jj;
         const ulong page = (ulong)(uint)bt[j / P.bs];
@@ -145,10 +175,58 @@ kernel void tc_attn_decode_split(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    /* A: scores. One simdgroup per key; lane walk over 8-element vectors,
-     *    fma in element order, butterfly 16..1, then * scale. The G heads'
-     *    chains are independent and interleaved for ILP; each head's own
-     *    operation sequence is exactly the contract's. */
+    if (ORD == 0) {
+        /* A (certified order): one thread per key. acc = +0, then
+         * acc = fma(q[i], k[i], acc) for i = 0..D-1, then * scale. The G
+         * heads' chains share the loaded k vector and are interleaved for
+         * ILP; each head's own operation sequence is exactly the contract's. */
+        for (uint jj = tid; jj < n; jj += D) {
+            device const uchar* krow = Kc + rowoff[jj];
+            float acc[GM];
+#pragma unroll
+            for (uint hh = 0; hh < GM; ++hh) acc[hh] = 0.0f;
+            for (uint v = 0; v < NV; ++v) {
+                float kf[8];
+                tc_ad_load8<FMT>(krow, v, kf);
+#pragma unroll
+                for (uint hh = 0; hh < GM; ++hh) {
+                    if (hh < G) {
+                        float a = acc[hh];
+                        if (QF == 0) {
+                            const ushort4 qa = *(threadgroup const ushort4*)&qs[hh][8u * v];
+                            const ushort4 qb = *(threadgroup const ushort4*)&qs[hh][8u * v + 4u];
+                            a = tcgr_fma(tcgr_bf16_to_f32(qa.x), kf[0], a);
+                            a = tcgr_fma(tcgr_bf16_to_f32(qa.y), kf[1], a);
+                            a = tcgr_fma(tcgr_bf16_to_f32(qa.z), kf[2], a);
+                            a = tcgr_fma(tcgr_bf16_to_f32(qa.w), kf[3], a);
+                            a = tcgr_fma(tcgr_bf16_to_f32(qb.x), kf[4], a);
+                            a = tcgr_fma(tcgr_bf16_to_f32(qb.y), kf[5], a);
+                            a = tcgr_fma(tcgr_bf16_to_f32(qb.z), kf[6], a);
+                            a = tcgr_fma(tcgr_bf16_to_f32(qb.w), kf[7], a);
+                        } else {
+                            const float4 qa = *(threadgroup const float4*)&qf[hh][8u * v];
+                            const float4 qb = *(threadgroup const float4*)&qf[hh][8u * v + 4u];
+                            a = tcgr_fma(qa.x, kf[0], a);
+                            a = tcgr_fma(qa.y, kf[1], a);
+                            a = tcgr_fma(qa.z, kf[2], a);
+                            a = tcgr_fma(qa.w, kf[3], a);
+                            a = tcgr_fma(qb.x, kf[4], a);
+                            a = tcgr_fma(qb.y, kf[5], a);
+                            a = tcgr_fma(qb.z, kf[6], a);
+                            a = tcgr_fma(qb.w, kf[7], a);
+                        }
+                        acc[hh] = a;
+                    }
+                }
+            }
+#pragma unroll
+            for (uint hh = 0; hh < GM; ++hh)
+                if (hh < G) sc[hh][jj] = tcgr_mul(acc[hh], P.scale);
+        }
+    } else {
+    /* A (legacy order, comparison only): one simdgroup per key; lane walk
+     *    over 8-element vectors, fma in element order, butterfly 16..1, then
+     *    * scale. bf16 Q only. */
     const bool has = lane < NV;                   /* D <= 256: at most one vector per lane */
     for (uint jb = sg; jb < n; jb += 2 * NSG) {
         /* two keys per pass: both loads issued before either chain */
@@ -194,6 +272,7 @@ kernel void tc_attn_decode_split(
                     if (hh < G) sc[hh][jk[u]] = tcgr_mul(acc[hh], P.scale);
             }
         }
+    }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -252,13 +331,14 @@ kernel void tc_attn_decode_split(
 
 /* ------------------------------------------------------------- combine */
 
-template <int D>
+template <int D, int OF>
 kernel void tc_attn_decode_combine(
     device const int*     ctx_lens   [[buffer(0)]],
     device const float*   part_acc   [[buffer(1)]],
     device const float*   part_ml    [[buffer(2)]],
-    device ushort*        O          [[buffer(3)]],
+    device uchar*         Ob         [[buffer(3)]],
     constant tc_attn_decode_params& P [[buffer(4)]],
+    device const float*   gate       [[buffer(5)]],
     uint2  tgp  [[threadgroup_position_in_grid]],
     uint   tid  [[thread_index_in_threadgroup]],
     uint   sg   [[simdgroup_index_in_threadgroup]],
@@ -301,7 +381,11 @@ kernel void tc_attn_decode_combine(
             num = tcgr_fma(es[i], pa[(ulong)(c + i) * D + d], num);
         }
     }
-    O[((ulong)m * P.Hq + h) * D + d] = tcgr_f32_to_bf16_rne(tcgr_div(num, den));
+    const ulong o = ((ulong)m * P.Hq + h) * D + d;
+    float y = tcgr_div(num, den);
+    if (P.has_gate) y = tcgr_mul(y, tcgr_sigmoid(gate[o]));
+    if (OF == 0) ((device ushort*)Ob)[o] = tcgr_f32_to_bf16_rne(y);
+    else         ((device float*)Ob)[o] = y;
 }
 
 /* --------------------------------------------------------- probe kernel */
@@ -333,32 +417,50 @@ kernel void tc_georefine_probe(
     o[7] = tcgr_bf16_to_f32(tcgr_f32_to_bf16_rne(tcgr_mul(a, b)));
 }
 
-#define TC_AD_INST(D, FMT, GM, NAME)                                              \
-    template [[host_name(NAME)]] kernel void tc_attn_decode_split<D, FMT, GM>(    \
-        device const ushort*, device const uchar*, device const uchar*,           \
+#define TC_AD_INST(D, FMT, GM, QF, ORD, NAME)                                     \
+    template [[host_name(NAME)]] kernel void tc_attn_decode_split<D, FMT, GM, QF, ORD>( \
+        device const uchar*, device const uchar*, device const uchar*,           \
         device const int*, device const int*, device const int*,                  \
         device float*, device float*, constant tc_attn_decode_params&,            \
         uint3, uint, uint, uint);
 
-/* name: tc_attn_decode_split_<kv>_d<D>_g<GM>; the host picks the smallest
- * GM >= num_q_heads / num_kv_heads (GM only sizes threadgroup memory and
- * unrolling; the arithmetic of a head does not depend on it). */
-TC_AD_INST(256, 0, 4, "tc_attn_decode_split_bf16_d256_g4")
-TC_AD_INST(256, 0, 8, "tc_attn_decode_split_bf16_d256_g8")
-TC_AD_INST(256, 0, 16, "tc_attn_decode_split_bf16_d256_g16")
-TC_AD_INST(128, 0, 4, "tc_attn_decode_split_bf16_d128_g4")
-TC_AD_INST(128, 0, 8, "tc_attn_decode_split_bf16_d128_g8")
-TC_AD_INST(128, 0, 16, "tc_attn_decode_split_bf16_d128_g16")
-TC_AD_INST(256, 1, 4, "tc_attn_decode_split_q8_0_d256_g4")
-TC_AD_INST(256, 1, 8, "tc_attn_decode_split_q8_0_d256_g8")
-TC_AD_INST(256, 1, 16, "tc_attn_decode_split_q8_0_d256_g16")
-TC_AD_INST(128, 1, 4, "tc_attn_decode_split_q8_0_d128_g4")
-TC_AD_INST(128, 1, 8, "tc_attn_decode_split_q8_0_d128_g8")
-TC_AD_INST(128, 1, 16, "tc_attn_decode_split_q8_0_d128_g16")
+/* name: tc_attn_decode_split_<kv>_q<bf16|f32>_d<D>_g<GM>[_xor]; the host
+ * picks the smallest GM >= heads per threadgroup (GM only sizes threadgroup
+ * memory and unrolling; the arithmetic of a head does not depend on it).
+ * f32 Q stops at GM 8 (threadgroup memory). _xor is the legacy score order,
+ * bf16 Q with bf16/q8_0 KV only. */
+#define TC_AD_INST_D(D)                                                                     \
+    TC_AD_INST(D, 0, 4, 0, 0, "tc_attn_decode_split_bf16_qbf16_d" #D "_g4")                 \
+    TC_AD_INST(D, 0, 8, 0, 0, "tc_attn_decode_split_bf16_qbf16_d" #D "_g8")                 \
+    TC_AD_INST(D, 0, 16, 0, 0, "tc_attn_decode_split_bf16_qbf16_d" #D "_g16")               \
+    TC_AD_INST(D, 1, 4, 0, 0, "tc_attn_decode_split_q8_0_qbf16_d" #D "_g4")                 \
+    TC_AD_INST(D, 1, 8, 0, 0, "tc_attn_decode_split_q8_0_qbf16_d" #D "_g8")                 \
+    TC_AD_INST(D, 1, 16, 0, 0, "tc_attn_decode_split_q8_0_qbf16_d" #D "_g16")               \
+    TC_AD_INST(D, 2, 4, 0, 0, "tc_attn_decode_split_f16_qbf16_d" #D "_g4")                  \
+    TC_AD_INST(D, 2, 8, 0, 0, "tc_attn_decode_split_f16_qbf16_d" #D "_g8")                  \
+    TC_AD_INST(D, 2, 16, 0, 0, "tc_attn_decode_split_f16_qbf16_d" #D "_g16")                \
+    TC_AD_INST(D, 0, 4, 1, 0, "tc_attn_decode_split_bf16_qf32_d" #D "_g4")                  \
+    TC_AD_INST(D, 0, 8, 1, 0, "tc_attn_decode_split_bf16_qf32_d" #D "_g8")                  \
+    TC_AD_INST(D, 1, 4, 1, 0, "tc_attn_decode_split_q8_0_qf32_d" #D "_g4")                  \
+    TC_AD_INST(D, 1, 8, 1, 0, "tc_attn_decode_split_q8_0_qf32_d" #D "_g8")                  \
+    TC_AD_INST(D, 2, 4, 1, 0, "tc_attn_decode_split_f16_qf32_d" #D "_g4")                   \
+    TC_AD_INST(D, 2, 8, 1, 0, "tc_attn_decode_split_f16_qf32_d" #D "_g8")                   \
+    TC_AD_INST(D, 0, 4, 0, 1, "tc_attn_decode_split_bf16_qbf16_d" #D "_g4_xor")             \
+    TC_AD_INST(D, 0, 8, 0, 1, "tc_attn_decode_split_bf16_qbf16_d" #D "_g8_xor")             \
+    TC_AD_INST(D, 0, 16, 0, 1, "tc_attn_decode_split_bf16_qbf16_d" #D "_g16_xor")           \
+    TC_AD_INST(D, 1, 4, 0, 1, "tc_attn_decode_split_q8_0_qbf16_d" #D "_g4_xor")             \
+    TC_AD_INST(D, 1, 8, 0, 1, "tc_attn_decode_split_q8_0_qbf16_d" #D "_g8_xor")             \
+    TC_AD_INST(D, 1, 16, 0, 1, "tc_attn_decode_split_q8_0_qbf16_d" #D "_g16_xor")
 
-template [[host_name("tc_attn_decode_combine_d256")]] kernel void tc_attn_decode_combine<256>(
-    device const int*, device const float*, device const float*, device ushort*,
-    constant tc_attn_decode_params&, uint2, uint, uint, uint);
-template [[host_name("tc_attn_decode_combine_d128")]] kernel void tc_attn_decode_combine<128>(
-    device const int*, device const float*, device const float*, device ushort*,
-    constant tc_attn_decode_params&, uint2, uint, uint, uint);
+TC_AD_INST_D(256)
+TC_AD_INST_D(128)
+
+#define TC_AD_COMB(D, OF, NAME)                                                           \
+    template [[host_name(NAME)]] kernel void tc_attn_decode_combine<D, OF>(               \
+        device const int*, device const float*, device const float*, device uchar*,       \
+        constant tc_attn_decode_params&, device const float*, uint2, uint, uint, uint);
+
+TC_AD_COMB(256, 0, "tc_attn_decode_combine_obf16_d256")
+TC_AD_COMB(256, 1, "tc_attn_decode_combine_of32_d256")
+TC_AD_COMB(128, 0, "tc_attn_decode_combine_obf16_d128")
+TC_AD_COMB(128, 1, "tc_attn_decode_combine_of32_d128")
