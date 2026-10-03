@@ -5,6 +5,23 @@ the *why*, and the *where it's going*. Top-level files in the repo root
 (`README.md`, `ROADMAP.md`, `CHANGELOG.md`, `ONBOARDING.md`, `CONTRIBUTING.md`)
 are the entry points; everything below goes deeper.
 
+## Where everything is (2026-10-03)
+
+- **[INDEX.md](INDEX.md)** — every tracked document under `docs/`, generated
+  by `scripts/build_doc_indexes.py`; the repository-wide list is the root
+  `INDEX.md`.
+- **[BRANCH_MAP_20261003.md](BRANCH_MAP_20261003.md)** — which branch holds
+  the split-K decode attention the native qLLM lane links, the DiLoCo
+  dropout-tolerance work, and the pre-public history.
+- **[OVERVIEW_0_1_23.md](OVERVIEW_0_1_23.md)** — the 0.1.23 README body as it
+  stood on 2026-08-30 (thesis, per-component table, family gating, layout).
+- **[deployment.md](deployment.md)** — the heterogeneous-mesh operating
+  handbook for the distributed substrate (4-rank reference deployment).
+- **[design/tc-cuda-universal-substrate-20260827.md](design/tc-cuda-universal-substrate-20260827.md)**
+  — the tc-cuda design: CUDA source as a fail-closed on-ramp to the substrate.
+- **[../lib/hip/README.md](../lib/hip/README.md)** — the experimental
+  HIP/chipStar backend (not qualified in 0.1.23).
+
 ## Reading order for a new contributor
 
 1. **[README.md](../README.md)** — the thesis ("CUDA for Apple"), what v0.1
