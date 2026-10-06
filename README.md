@@ -1,110 +1,352 @@
 # tensorcore
 
-tensorcore is a C-ABI tensor runtime for Apple Metal, portable CPU, NVIDIA CUDA and (experimentally) HIP: one set of `tc_*` functions in `include/tensorcore/*.h` for GEMM, attention, training kernels, convolution, quantized GEMV, GGUF loading and distributed collectives, with the backend chosen at runtime. In the Tsotchke ecosystem it is the CUDA-on-Metal layer: the library the native qLLM engine links for its decode attention, the substrate on which GeoRefine's exact kernels land as `tc_*` ops with Metal and CUDA backends, and the home of tc-cuda, a fail-closed frontend for CUDA source.
 
-## What this is
+**A cross-platform tensor runtime, with Metal as its flagship backend.**
 
-tensorcore (version 0.1.23, [CHANGELOG.md](CHANGELOG.md)) is a kernel library with a stable C ABI. A caller creates a context with `tc_init`, allocates `tc_buffer` objects, submits work on a `tc_stream`, and gets a `tc_status_t` back from every call; the dispatch picks Metal `simdgroup_matrix` kernels on Apple GPUs, MPS or Accelerate as fallbacks, AMX/AVX2/NEON portable-CPU kernels, or CUDA, and `tc_last_backend` reports which path served a call. The 0.1.23 release is qualified on Apple Metal (M2 Ultra), portable macOS/Linux/Windows CPU, Jetson CUDA 11.4 (`sm_72`) and Blackwell CUDA 13 (`sm_120`); M5/Metal 4 TensorOps, HIP/chipStar, Ampere and Windows CUDA are implemented but not qualified ([docs/releases/0.1.23.md](docs/releases/0.1.23.md)). "Implemented" is never treated as "supported" without a runtime receipt.
+`tensorcore` is the missing software layer that turns the matrix units on
+M-series GPUs into a training-grade foundation. It does for Metal what
+cuBLAS + cuDNN + CUTLASS + NCCL + ggml-quants combined do for CUDA: one
+hardware-aware library and one C ABI. Version 0.1.23 is release-qualified on
+Apple Metal, portable macOS/Linux/Windows CPU targets, Jetson CUDA 11.4, and
+Blackwell CUDA 13. M5/Metal 4 and HIP source paths remain experimental until
+physical runtime evidence exists.
 
-What it does:
+## Release status — 0.1.23
 
-- **Dense and quantized compute.** `tc_gemm` (fp16, bf16, fp32, int8; sync, async, batched), `tc_attention_forward`/`tc_attention_backward` (FlashAttention-2 design, D=64/128, causal, GQA, sliding window, ALiBi), `tc_conv2d_forward`, the training kernels (`tc_rmsnorm_*`, `tc_layernorm_*`, `tc_rope_forward`, `tc_swiglu_*`, `tc_softmax_*`, `tc_adamw_step`, fused norm+GEMV), `tc_quantize_weights` and `tc_gemv_quantized` (ggml Q4_0/Q8_0), `tc_gguf_open` and the GGUF v3 reader.
-- **Distributed and DiLoCo.** `tc_dist_init`, `tc_allreduce`, `tc_broadcast`, `tc_allgather`, `tc_barrier` over a single-host ring or portable Gloo TCP with authenticated transports ([docs/transport_auth.md](docs/transport_auth.md)); DiLoCo outer-loop training with versioned state and capability discovery ([docs/diloco.md](docs/diloco.md)).
-- **Geometric and quantum ops for the sibling projects.** Poincaré, sphere, Lorentz, torus, product-manifold, Lie-group, metric, geodesic, Riemannian Adam, density-matrix, quantum-gate and phase-attention headers, portable-CPU implementations today ([docs/unified_substrate_roadmap.md](docs/unified_substrate_roadmap.md)).
-- **tc-cuda.** A CUDA-source frontend that checks a file against the 55-construct v1 subset in `docs/tc-cuda/subset.v1.json` and refuses anything outside it (`scripts/tc_cuda.py check SOURCE.cu`). It validates source only; CUDA-to-Metal lowering and execution are designed ([docs/design/tc-cuda-universal-substrate-20260827.md](docs/design/tc-cuda-universal-substrate-20260827.md)) and not implemented.
-- **Bindings.** Python (ctypes, full ABI), PyTorch (PrivateUse1 backend), Rust, Swift, WebAssembly, Eshkol FFI bridge, C/C++ via CMake package and pkg-config.
+| Surface | Qualification |
+|---|---|
+| Apple Metal | Full 53-test representative M2 Ultra run |
+| Portable CPU | arm64 local suite plus Windows x64/MSVC build, tests, install, and Python DLL smoke |
+| NVIDIA CUDA | Jetson `sm_72` and RTX PRO 6000 Blackwell `sm_120`; explicit CUDA backend/kernel evidence |
+| DiLoCo | Capability discovery, deterministic v1/v2 state, SHA-256 v2 integrity, mixed-version tests |
+| Bindings | Python, Rust, Swift, WebAssembly, PyTorch, Eshkol, C, C++, CMake, and pkg-config contracts |
+| Not qualified | Physical M5 TensorOps, HIP/chipStar, Ampere release evidence, Windows CUDA |
 
-What it is not: not a framework, not an autograd engine, not a model runtime. Models are assembled by callers (qLLM, the examples) from these primitives.
+See **[the complete 0.1.23 release notes](docs/releases/0.1.23.md)** for the
+support matrix, ABI changes, upgrade guidance, artifacts, evidence, and known
+limitations. “Implemented” is not treated as “supported” without a qualifying
+runtime receipt.
 
-## Where it sits in the Tsotchke ecosystem
-
-tensorcore is the compute layer under the native engines. The owner's rule: tensorcore is the CUDA-on-Metal C ABI, and GeoRefine's kernels land here as `tc_*` ops with a Metal backend and a CUDA backend, never as one-off Metal ports. The ecosystem map is in Selene (`ECOSYSTEM_MAP.md`, being written by tsotchke-chan; until then the canonical table is in Selene's `DOCUMENTATION_STANDARD_20261003.md`).
-
-- **qLLM (semiclassical_qllm) consumes it.** `QLLM_ENABLE_TENSORCORE` links the `tc_*` GEMM adapter (`find_package(tensorcore 0.1 CONFIG)` in qLLM's CMake), and the native Metal engine's decode attention has a route through this library's bitwise split-K op (`QLLM_ATTN_DECODE=tensorcore_splitk`). ICC's lane descriptor for the native 35B on `:8005` records the 2026-09-25 restart as linked against tensorcore `claude/tc-longctx-20260925` (`a68cdd7`); that op is on a branch, not the main checkout ([docs/BRANCH_MAP_20261003.md](docs/BRANCH_MAP_20261003.md)).
-- **GeoRefine (local checkout `attention`) lands kernels here.** The split-K decode attention is the first op of its fixed-order kernel family; the MIV GEMV, grouped expert GEMV, GDN and token-selection ops are specified in Selene: `TENSORCORE_MIV_ABI_SPEC_20260925.md` (the proposed `tc_miv_*` header), `TENSORCORE_TC_SELECT_SPEC_20260926.md` (one `tc_select` contract for every engine) and `TENSORCORE_GEOREFINE_COORDINATION_20260925.md` (the lane split and the five-step Metal priority list). None of the `tc_miv_*` or `tc_select` symbols exists in this repository yet.
-- **ICC** indexes this repository as `tensorcore`, grades its oracles (`.icc/completion-oracles.yaml`), registers `computer_mesh` as its deployment mesh and `qllm` and `quantum_geometric_tensor` as consumers, and points its serving lane descriptors at specific tensorcore builds.
-- **tsotchke-chan / Selene**: her Atlas lanes decode through the native qLLM engine that links this library; Selene holds the ABI specs above and the campaign ledger.
-- **Eshkol** calls in through the opt-in FFI bridge (`eshkol/`, `include/tensorcore/eshkol_bridge.h`); **QGTL** and **Moonlab** are the targets of the geometric/quantum op roadmap and of the WebAssembly binding (Moonlab's browser demo gallery); **MoThRA** is the residency layer the fixed-order kernel family is built for.
-
-## Status and evidence
-
-State: **release-qualified at 0.1.23 for Metal, portable CPU, Jetson and Blackwell CUDA; the ecosystem kernel work (split-K decode attention) is a certified candidate on a branch; tc-cuda is a source checker only.** Dated 2026-10-03.
-
-- 0.1.23 qualification matrix, limitations and the pre-tag verification commands: [docs/releases/0.1.23.md](docs/releases/0.1.23.md). ICC oracle `tensorcore-production-release-closure-20260824` graded 2026-10-03: `blocked`, 4 of 5 criteria PASS, `finish_campaign_hard_gates` FAIL (the campaign's remaining hard gate; [docs/campaigns/tensorcore-finish-20260824/README.md](docs/campaigns/tensorcore-finish-20260824/README.md)).
-- Measured Metal numbers on M2 Ultra, same binary as the test suite, reproduce within ±5% ([docs/benchmarks.md](docs/benchmarks.md)): `tc_gemm` fp16 **17.88 TFLOPS at 4096³** (7.69 ms), fp32 2.46 TFLOPS; `tc_attention_forward` fp16 D=64 7.07 TFLOPS at B=1, H=32, S=4096; Q4_0 async batched GEMV 186 tok/s, 632 GB/s on the synthetic 7B decode harness. Cross-device numbers against an RTX 3090: [docs/cross_device_perf.md](docs/cross_device_perf.md).
-- Split-K decode attention (`tc_attention_decode_splitk`, branch `claude/tc-longctx-20260925` at `a68cdd7`): gates G0-G6 diff 0 against the CPU reference, G7a f16 == reference over 120 calls, encoder == sync over 936 calls, portable CPU build PASS, 600 us GPU per decode step at 65,536 context in the engine configuration (receipts in the two commit messages; test `tests/test_attention_decode_splitk.c` on that branch). Served on the `:8005` native lane since 2026-09-25 per ICC's lane descriptor.
-- ICC oracle `tensorcore-qllm-native-dispatch` graded 2026-10-03: `blocked`, 2 of 12 PASS (runtime evidence present and failure-free; the dispatch, capability-ABI, four-dtype, clean-source, cross-node mesh and checkpoint-resume criteria FAIL). The qLLM-side dispatch is not certified.
-- The 2026-06-27 ICC audit (129/130 oracle criteria PASS across 13 oracles) describes the pre-public-source history and is kept as a record: [docs/icc_audit_2026-06-27.md](docs/icc_audit_2026-06-27.md).
-
-## Build, run, test
-
-Platforms: macOS (Apple Silicon, Metal; Intel, portable CPU), Linux x86_64/arm64 (portable CPU; CUDA with the toolkit), Windows x64/MSVC (portable CPU). Requirements and the zero-to-running path: [docs/development_setup.md](docs/development_setup.md).
-
-```sh
-cmake -B build -DCMAKE_BUILD_TYPE=Release        # add -DTC_ENABLE_METAL=OFF for portable CPU
-cmake --build build -j
-ctest --test-dir build --output-on-failure        # the correctness gate ("green")
-./build/bench/bench_gemm                          # TFLOPS sweep; prints the backend per call
-./build/bench/bench_attention
-./build/bench/bench_inference_7b                  # Q4_0 7B decode harness
-./build/examples/hello_gemm
-cmake --install build --prefix /opt/tensorcore    # headers, static + shared libs, CMake package, .pc, metallib
-python3 -m pip install -e . --no-build-isolation  # Python binding; TENSORCORE_LIB points at the installed library
+```
+                          ┌──────────────────────┐
+                          │   tensorcore         │
+                          │   ─ tc_gemm          │  ← cuBLAS
+                          │   ─ tc_attention_*   │  ← cuDNN attention
+                          │   ─ tc_conv2d_*      │  ← cuDNN conv
+                          │   ─ tc_rmsnorm / RoPE│  ← cuDNN norms
+                          │   ─ tc_swiglu / softmax / AdamW
+                          │   ─ tc_gemv_quantized│  ← ggml Q4_0 / Q8_0
+                          │   ─ tc_gguf_*        │  ← GGUF v3 reader
+                          │   ─ tc_allreduce / broadcast / allgather
+                          │                       ─ NCCL primitives
+                          └──────────┬───────────┘
+                                     │
+                          ┌──────────▼───────────┐
+                          │  Apple GPU            │
+                          │  ─ simdgroup_matrix   │  (M1+)
+                          │  ─ mpp::tensor_ops    │  (M5+)
+                          └───────────────────────┘
 ```
 
-`make help` lists the Makefile targets (`build`, `test`, `bench`, `smoke`, `check-headers`, `check-exports`, `check-python`, `docs-check`, `icc-gates`, `wheel`). The CI gates ([docs/ci_and_scripts.md](docs/ci_and_scripts.md); `.github/workflows/ci.yml`) are the jobs `docs` (`scripts/check_docs_links.py`, the tc-cuda subset authority `scripts/check_tc_cuda_subset.py` and `scripts/tc_cuda_selftest.py`, the release-privacy gate `scripts/check_release_privacy.py`, and every evidence-checker selftest), `topology-authority-portable`, `portable-cpu`, `portable-windows`, `build-and-test` and `build-macos-15`; `hardware-evidence.yml`, `sdk26-compile-evidence.yml` and `release.yml` cover physical runners, Metal 4 compile evidence and release artifacts. The pre-tag release gate is the command list in [docs/releases/0.1.23.md](docs/releases/0.1.23.md) and the runbook [docs/release_process.md](docs/release_process.md). Windows portable CPU: `scripts/ci_windows_cpu.ps1`. Linking from another project: [docs/integrating_tensorcore.md](docs/integrating_tensorcore.md) and [examples/native_sdk_consumer/README.md](examples/native_sdk_consumer/README.md).
+## The thesis
 
-## Architecture
+NVIDIA's moat in AI is **software stack maturity × silicon × interconnect**.
+Two of those three are pure software. Apple has the silicon: per-watt
+inference that NVIDIA can't match without changing chips, and unified
+memory that removes the entire host/device transfer problem class. What
+Apple is missing is the *cuBLAS-grade kernel library on top of Metal*.
 
-| Module | Path | What it is |
+`tensorcore` is the bet that closing that software gap completely changes
+the economics for any team training models that fit in ≤32 Macs of unified
+memory.
+
+For the direct mapping of every CUDA primitive to its tensorcore
+equivalent, see **[docs/cuda_comparison.md](docs/cuda_comparison.md)**.
+
+## What v0.1.23 ships (Metal measurements on M2 Ultra)
+
+| Component | Status | Numbers |
 |---|---|---|
-| Public C ABI | `include/tensorcore/*.h` (37 headers; umbrella `tensorcore.h`) | `tc_init`, `tc_shutdown`, `tc_device_info_get`, `tc_buffer_alloc`/`tc_buffer_free`/`tc_buffer_map`/`tc_buffer_from_ptr`, `tc_stream_create`/`tc_stream_sync`, `tc_status_t` and `tc_status_string`, `tc_runtime_capabilities_get`; per-area headers below. Reference: [docs/api_reference.md](docs/api_reference.md), one line per symbol in [docs/api_overview.md](docs/api_overview.md). |
-| Device, pipeline cache, buffer pool, autotune | `lib/core/` (`device.mm`, `pipeline_cache.mm`, `buffer_pool.mm`, `autotune.cpp`) | Metal device init and family gating (Apple7..Apple10, Apple11 reserved; [docs/family_gating.md](docs/family_gating.md)), `tc_backend_name`, `tc_last_backend`. [docs/architecture.md](docs/architecture.md), [docs/memory_model.md](docs/memory_model.md). |
-| Op dispatch | `lib/ops/` (`gemm.mm`, `attention.mm`, `training.mm`, `conv.mm`, `quantized.mm` and the `*_cpu.cpp` portable kernels, including `gemm_cpu_amx.cpp`, `gemm_cpu_avx2.cpp`, `gemm_cpu_neon.cpp`) | `tc_gemm`, `tc_gemm_async`, `tc_gemm_batched`, `tc_attention_forward`, `tc_attention_backward`, `tc_conv2d_forward`, `tc_conv2d_backward_input`, `tc_conv2d_backward_weight`, `tc_gemv_quantized`, the training kernels, the geometric and quantum ops. [docs/gemm.md](docs/gemm.md), [docs/attention.md](docs/attention.md), [docs/training_kernels.md](docs/training_kernels.md), [docs/conv2d.md](docs/conv2d.md), [docs/quantized.md](docs/quantized.md). |
-| Metal kernels | `kernels/metal/*.metal` (17 files; `gemm_simdgroup.metal`, `gemm_async.metal`, `flash_attention.metal`, `flash_attention_d128.metal`, the backward kernels, `gemm_quantized.metal`, `training_kernels.metal`, `conv2d.metal`, `tensorops_*.metal`) compiled to `tensorcore.metallib` by `cmake/compile_metallib.cmake` | [docs/kernels.md](docs/kernels.md). The split-K decode kernel `attention_decode_splitk.metal` is on the branch named in [docs/BRANCH_MAP_20261003.md](docs/BRANCH_MAP_20261003.md). |
-| CUDA backend | `lib/cuda/` (`device.cpp`, `buffer.cpp`, `gemm.cpp`, `sparse_gemm.cpp`, `training.cu`, `riemannian_adam.cu`) | `tc_cuda_init`, `tc_cuda_is_active`, `tc_cuda_device_count`, `tc_cuda_device_at`, `tc_cuda_select_device`, `tc_cuda_last_kernel_name` (`include/tensorcore/cuda.h`); `tc_init` auto-attempts `tc_cuda_init` on CUDA builds. |
-| HIP/chipStar backend (experimental) | `lib/hip/` | `tc_hip_init`, `tc_hip_device_info_get`, `tc_hip_device_count`, `tc_hip_device_at`, `tc_hip_select_device`, `tc_hip_last_kernel_name` (`include/tensorcore/hip.h`). Not qualified in 0.1.23. [lib/hip/README.md](lib/hip/README.md). |
-| Fallbacks and Metal 4 | `lib/fallback/` (`mps_gemm.mm`, `accelerate_gemm.c`), `lib/tensorops/tensorops_m5.mm` (SDK-gated) | MPS and Accelerate paths exercised by dispatch; M5 TensorOps compile-gated, no physical runtime receipt. |
-| GGUF reader | `lib/io/gguf.c` | `tc_gguf_open`, `tc_gguf_close`, `tc_gguf_load_supported_tensors`, `tc_gguf_get_llama_config`. [docs/gguf.md](docs/gguf.md). |
-| Distributed, DiLoCo, transport auth | `lib/distributed/` (`distributed.mm`, `ring_local.mm`, `distributed_cpu.cpp`, `gloo_tcp.cpp`, `diloco.cpp`, `transport_auth.cpp`) | `tc_dist_init`, `tc_dist_finalize`, `tc_allreduce`, `tc_broadcast`, `tc_allgather`, `tc_barrier`; DiLoCo state v1/v2. [docs/distributed.md](docs/distributed.md), [docs/diloco.md](docs/diloco.md), [docs/transport_auth.md](docs/transport_auth.md), [docs/deployment.md](docs/deployment.md). |
-| tc-cuda frontend | `scripts/tc_cuda.py`, `scripts/check_tc_cuda_subset.py`, `docs/tc-cuda/subset.v1.json` | `python3 scripts/tc_cuda.py check SOURCE.cu --manifest-output manifest.json` emits a `checked` manifest or a build error naming the construct. [docs/tc-cuda/README.md](docs/tc-cuda/README.md). |
-| Mesh resource scheduler and topology authority | `scripts/mesh_resource_scheduler.py`, `scripts/topology_authority.py`, `configs/` | Lease and queue control for shared hardware; the no-hardcoded-topology ICC gate. [docs/mesh_resource_scheduler.md](docs/mesh_resource_scheduler.md), [docs/topology_authority.md](docs/topology_authority.md). |
-| Bindings | `python/tensorcore/__init__.py`, `bindings/pytorch/`, `bindings/rust/tensorcore-rs/`, `bindings/swift/TensorCore/`, `bindings/wasm/`, `eshkol/` | [docs/python.md](docs/python.md), [bindings/rust/tensorcore-rs/README.md](bindings/rust/tensorcore-rs/README.md), [bindings/swift/TensorCore/README.md](bindings/swift/TensorCore/README.md), [bindings/wasm/README.md](bindings/wasm/README.md), [docs/eshkol_integration.md](docs/eshkol_integration.md), [eshkol/bridge/INTEGRATION.md](eshkol/bridge/INTEGRATION.md). |
-| Tests, benches, examples, evals | `tests/` (51 C tests under CTest), `bench/`, `examples/`, `evals/` | [tests/README.md](tests/README.md), [bench/README.md](bench/README.md), [examples/README.md](examples/README.md), [evals/README.md](evals/README.md). |
+| `tc_gemm` fp32 | bit-exact vs Accelerate | 2.46 TFLOPS @ 4096³ |
+| `tc_gemm` fp16 (Apple7+) | scaled-RMS err ≤ 5e-3 vs ref | **17.88 TFLOPS @ 4096³ (~66% of peak)** |
+| `tc_gemm` bf16 (Apple9+ native, Apple7..8 fallback) | scaled-RMS ≤ 3e-3 | correctness verified |
+| `tc_gemm` int8 (public MPS fallback on Apple GPUs) | bit-exact i32 results in the tested matrix suite | correctness verified |
+| `tc_gemm_*_128` 128×128 tile | env-flag opt-in | regresses v0.1; v0.2 retunes |
+| `tc_attention_forward` fp16 D=64, causal/GQA/window/ALiBi | scaled-RMS ≤ 1e-3 | 7.07 TFLOPS @ B=1, H=32, S=4096 |
+| `tc_attention_forward` fp16 D=128 | correctness verified | bench harness v0.2 |
+| `tc_attention_backward` fp16 D=64/D=128 | scaled-RMS ≤ 3e-3 | LSE-saved scheme |
+| Q4_0 / Q8_0 quantized GEMV plus GPU quantize | bit-exact vs dequant ref | 7B decode harness |
+| Q4_0 async-stream batched GEMV | ~79% of LPDDR5 peak bw | **186 tok/s, 632 GB/s @ synthetic 7B decode** |
+| RMSnorm / LayerNorm / RoPE / SwiGLU / softmax / AdamW | Metal, portable CPU, and CUDA managed-memory kernels | C tests + Python smoke |
+| Fused RMSnorm/LayerNorm+GEMV | inference projection primitives | correctness vs separate paths |
+| Conv2D fwd + backward (im2col + GEMM) | scaled-RMS ≤ 1e-3 | multi-batch validated |
+| GGUF reader | v3 metadata, tensors, bulk copy, Q4/Q8 descriptors | synthetic + Q4 GEMV end-to-end |
+| Python ctypes binding | full ABI surface, NumPy interop | covered by CTest `python_basic` |
+| Distributed (single-host ring + portable GLOO TCP) | bit-exact local ranks | thread, fork, and TCP transports |
+| MPS + Accelerate fallback | wired, exercised by dispatch | — |
+| **Portable CPU backend** | builds on Linux / Intel-Mac with `TC_ENABLE_METAL=OFF`; covers buffers, streams, GEMM, attention/training/conv, GGUF, `TC_DIST_SINGLE`, GLOO TCP, DiLoCo, and sparse compression. | for non-Apple mesh workers |
+| CTest suite | all applicable tests pass on Metal and portable CPU builds | `ctest --test-dir build` |
+| CMake / pkg-config / Python install | `tensorcore::tensorcore[_shared]`, `tensorcore.pc` | out-of-tree consumers tested on macOS, Linux, and Windows |
 
-## Documentation map
+## Public C ABI — `include/tensorcore/*.h`
 
-Every tracked document is reachable from [INDEX.md](INDEX.md) (generated by `scripts/build_doc_indexes.py`); the curated reading paths are in [docs/README.md](docs/README.md).
+A stable C ABI you can read end-to-end in an afternoon. Thirty-seven public
+headers including the umbrella. Grouped:
 
-- **Status (dated):** [docs/BRANCH_MAP_20261003.md](docs/BRANCH_MAP_20261003.md) (which branch holds what), [docs/OVERVIEW_0_1_23.md](docs/OVERVIEW_0_1_23.md) (the 0.1.23 README body as it stood on 2026-08-30: thesis, the per-component table, family gating, layout, what-is-next), [docs/releases/0.1.23.md](docs/releases/0.1.23.md), [CHANGELOG.md](CHANGELOG.md), [ROADMAP.md](ROADMAP.md).
-- **Design:** [docs/architecture.md](docs/architecture.md), [docs/memory_model.md](docs/memory_model.md), [docs/numerics.md](docs/numerics.md), [docs/dtypes.md](docs/dtypes.md), [docs/family_gating.md](docs/family_gating.md), [docs/precision_emulation.md](docs/precision_emulation.md), [docs/cuda_comparison.md](docs/cuda_comparison.md), [docs/design/tc-cuda-universal-substrate-20260827.md](docs/design/tc-cuda-universal-substrate-20260827.md), [docs/tc-cuda/README.md](docs/tc-cuda/README.md), [docs/unified_substrate_roadmap.md](docs/unified_substrate_roadmap.md). The GeoRefine-kernel ABI specs live in Selene (`TENSORCORE_MIV_ABI_SPEC_20260925.md`, `TENSORCORE_TC_SELECT_SPEC_20260926.md`, `TENSORCORE_GEOREFINE_COORDINATION_20260925.md`) and are linked, not copied.
-- **API and kernels:** [docs/api_reference.md](docs/api_reference.md), [docs/api_overview.md](docs/api_overview.md), [docs/gemm.md](docs/gemm.md), [docs/attention.md](docs/attention.md), [docs/training_kernels.md](docs/training_kernels.md), [docs/conv2d.md](docs/conv2d.md), [docs/quantized.md](docs/quantized.md), [docs/gguf.md](docs/gguf.md), [docs/kernels.md](docs/kernels.md), [docs/distributed.md](docs/distributed.md), [docs/diloco.md](docs/diloco.md), [docs/transport_auth.md](docs/transport_auth.md), [docs/extending.md](docs/extending.md), [docs/glossary.md](docs/glossary.md).
-- **Runbooks:** [docs/development_setup.md](docs/development_setup.md), [docs/integrating_tensorcore.md](docs/integrating_tensorcore.md), [docs/python.md](docs/python.md), [docs/eshkol_integration.md](docs/eshkol_integration.md), [docs/inference.md](docs/inference.md), [docs/training_loop.md](docs/training_loop.md), [docs/deployment.md](docs/deployment.md), [docs/mesh_resource_scheduler.md](docs/mesh_resource_scheduler.md), [docs/topology_authority.md](docs/topology_authority.md), [docs/hardware_runner_setup.md](docs/hardware_runner_setup.md), [docs/hardware_evidence_contribution.md](docs/hardware_evidence_contribution.md), [docs/release_process.md](docs/release_process.md), [docs/release_privacy.md](docs/release_privacy.md), [docs/ci_and_scripts.md](docs/ci_and_scripts.md), [docs/observability.md](docs/observability.md), [docs/troubleshooting.md](docs/troubleshooting.md), [docs/faq.md](docs/faq.md), [ONBOARDING.md](ONBOARDING.md), [CONTRIBUTING.md](CONTRIBUTING.md), [SECURITY.md](SECURITY.md).
-- **Research and campaigns:** [docs/research/TENSORCORE_BEYOND_SOTA_CAMPAIGN_2026-07-14.md](docs/research/TENSORCORE_BEYOND_SOTA_CAMPAIGN_2026-07-14.md), [docs/research/cuda_on_metal_ecosystem_survey_20260828.md](docs/research/cuda_on_metal_ecosystem_survey_20260828.md), [docs/research/cumetal-eval-20260827.md](docs/research/cumetal-eval-20260827.md), [docs/tensorcore_full_capability_campaign.md](docs/tensorcore_full_capability_campaign.md), [docs/campaigns/tensorcore-finish-20260824/README.md](docs/campaigns/tensorcore-finish-20260824/README.md), [docs/campaigns/tensorcore-full-capability-20260714/README.md](docs/campaigns/tensorcore-full-capability-20260714/README.md), [docs/kimi_10gbe_procurement.md](docs/kimi_10gbe_procurement.md).
-- **Receipts and audits:** [docs/benchmarks.md](docs/benchmarks.md), [docs/cross_device_perf.md](docs/cross_device_perf.md), [docs/codebase_audit.md](docs/codebase_audit.md), [docs/icc_audit_2026-06-27.md](docs/icc_audit_2026-06-27.md) (and the [2026-06-26](docs/icc_audit_2026-06-26.md), [2026-06-25](docs/icc_audit_2026-06-25.md) audits before it; all three describe the pre-public-source history).
+- **Lifecycle:** `tc_init`, `tc_shutdown`, `tc_device_info_get`,
+  `tc_buffer_alloc`/`_free`/`_map`/`_size`, `tc_stream_create`/`_destroy`/`_sync`.
+- **GEMM:** `tc_gemm`, `tc_gemm_async`, `tc_gemm_batched` (fp16, bf16, fp32,
+  int8). Diagnostics: `tc_last_backend`, `tc_backend_name`.
+- **Attention:** `tc_attention_forward`/`_async`, `tc_attention_backward`.
+  Causal, GQA, sliding window, ALiBi, LSE save — all via the same descriptor.
+- **Training kernels:** `tc_rmsnorm_*`, `tc_layernorm_*`, `tc_rope_forward`,
+  `tc_swiglu_*`, `tc_softmax_*`, `tc_adamw_step`,
+  `tc_fused_rmsnorm_gemv`, `tc_fused_layernorm_gemv`.
+- **Conv2D:** `tc_conv2d_forward`, `tc_conv2d_backward_input`,
+  `tc_conv2d_backward_weight`.
+- **Quantized:** `tc_quantize_weights`, `tc_gemv_quantized`/`_async`,
+  `tc_quantized_size`.
+- **GGUF:** `tc_gguf_open`/`_close`, metadata getters, tensor iteration,
+  `tc_gguf_load_supported_tensors`, matrix descriptor helpers,
+  `tc_gguf_get_llama_config`.
+- **Distributed:** `tc_dist_init`/`_finalize`, authenticated Gloo/remote/mesh
+  constructors, `tc_allreduce`, `tc_broadcast`, `tc_allgather`, `tc_barrier`.
 
-## For agents (ICC, tsotchke-chan)
+Complete reference: **[docs/api_reference.md](docs/api_reference.md)**.
 
-- **ICC repo name:** `tensorcore`. Refresh before querying: `bin/icc status --repo tensorcore --check-staleness`; reindex serially and nice'd (`nice -n 15 bin/icc reindex --repo tensorcore --full`). `make icc-audit` (with `ICC_HOME` set) runs `icc index` and `icc build-memory`; `make icc-gates` runs `scripts/icc_gates.sh` over `.icc/patterns/` (the `no-hardcoded-topology` audit gate).
-- **Oracles** (`.icc/completion-oracles.yaml`, graded with `bin/icc completion-oracle --repo tensorcore --target <name>`): `cuda-for-apple-public-integration`, `tensorcore-production-release-closure-20260824`, `tensorcore-qllm-native-dispatch`, `tensorcore-scheduler-reconciler`, `pytorch-bridge-runtime-evidence`, `eshkol-bridge-runtime-evidence`, `sparse-24-runtime-evidence`, `geometric-ops-runtime-evidence`, `quantum-ops-runtime-evidence`, `mesh-collective-runtime-evidence`, `remote-shard-runtime-evidence`, `python-substrate-runtime-evidence`, `rust-crate-runtime-evidence`, `swift-package-runtime-evidence`, `wasm-bindings-runtime-evidence`, `adversarial-evals-runtime-evidence`, `doc-truth-runtime-evidence`, `tensorcore-architecture-model`, `tensorcore-public-cross-platform-release`, `tensorcore-topology-authority`, `tensorcore-apple-family-runtime`. Gate semantics in `.icc/gate-semantics.json`; the architecture model in `.icc/architecture-model.yaml`.
-- **Receipts:** runtime traces in `.icc/runtime-traces/` and `.icc/runtime-traces-oracle-view/*.jsonl` (gitignored except the oracle and pattern files; regenerated by the `scripts/run_*_evidence.py` harnesses and checked by the matching `scripts/check_*_evidence.py`); release evidence per [docs/releases/0.1.23.md](docs/releases/0.1.23.md); measured numbers in [docs/benchmarks.md](docs/benchmarks.md); the split-K receipts in the commit messages of `claude/tc-longctx-20260925`; ICC's artifact root for this repo holds the index and patch-trial worktrees.
-- **Rules:** public source (MIT); the release-privacy gate forbids personal home paths, account-qualified hosts, private network addresses and private repository names in tracked text, so public text uses neutral placeholders. Merges and pushes are owner-run; the `:8005` lane links a branch build, so do not rebase or delete `claude/tc-longctx-20260925` / `claude/metal-splitk-attn-20260925` without the owner. No work in `/tmp`; worktrees under `.worktrees/`; scratch under `.scratch/` (gitignored). Atlas builds and benchmarks run only in windows the owner declares. No AI attribution anywhere.
-- **tsotchke-chan:** she does not maintain this repository; her lanes depend on it through qLLM's native engine. Consult her before changing anything the lane descriptors point at (the branch, the metallib paths, the decode-attention route), and keep make-before-break for her serving lanes.
+## Apple GPU family gating
 
-## Related repositories
+| Family | Chips | Native MMA dtypes | TensorOps M5 |
+|---|---|---|---|
+| Apple7 | M1 | fp16, fp32 | — |
+| Apple8 | M2 | fp16, fp32 | — |
+| Apple9 | M3, M4, A17/A18 | + bf16 | — |
+| Apple10 | M5 | fp16, bf16, fp32 | Experimental; SDK 26.0+ and physical M5 evidence required |
+| Apple11 | reserved ABI value | — | — |
 
-| Canonical name | Repo | Relationship to tensorcore |
-|---|---|---|
-| ICC (Infinite Context Coder) | [Tsotchke-Corporation/infinite_context_coder](https://github.com/Tsotchke-Corporation/infinite_context_coder) | indexes and grades this repo; its serving lane descriptors name tensorcore builds |
-| tsotchke-chan / Selene | [Tsotchke-Corporation/Selene](https://github.com/Tsotchke-Corporation/Selene), tsotchke-chan, computer_mesh | holds the `tc_miv_*`/`tc_select` specs and the ecosystem map; her lanes decode through qLLM linked to this library; computer_mesh is the registered deployment mesh |
-| GeoRefine | Tsotchke-Corporation (private; local checkout `attention`) | its exact kernels land here as `tc_*` ops with Metal and CUDA backends; the split-K decode attention is the first |
-| qLLM (semiclassical_qllm) | [tsotchke/semiclassical_qllm](https://github.com/tsotchke/semiclassical_qllm) | links the `tc_*` GEMM adapter and the split-K decode attention route; ICC registers it as the large-model consumer |
-| MoThRA | [Tsotchke-Corporation/mothra](https://github.com/Tsotchke-Corporation/mothra) | the residency and routing layer the fixed-order kernel family serves |
-| QGTL | [tsotchke/quantum_geometric_tensor](https://github.com/tsotchke/quantum_geometric_tensor) | consumer of the geometric/quantum op roadmap; ICC registers its mesh evidence as consumer evidence |
-| Moonlab | [tsotchke/moonlab](https://github.com/tsotchke/moonlab) | the WebAssembly binding targets its browser demo gallery |
-| Eshkol | [tsotchke/eshkol](https://github.com/tsotchke/eshkol) | opt-in FFI bridge in `eshkol/` |
-| Noesis | [Tsotchke-Corporation/noesis](https://github.com/Tsotchke-Corporation/noesis) | named consumer of the geometric op roadmap |
+bf16 falls back on Apple7..8. Integer GEMM uses the tested MPS path on
+every Apple family because public MSL exposes no integer
+`simdgroup_matrix` element type. One library binary; no per-chip
+builds. See **[docs/family_gating.md](docs/family_gating.md)**.
 
-## License and contact
+## Where it slots in
 
-MIT, see [LICENSE](LICENSE). Citation metadata in `CITATION.cff`. Security reports per [SECURITY.md](SECURITY.md). Public archive: [tsotchke/tensorcore](https://github.com/tsotchke/tensorcore).
+```
+                          ┌──────────────────┐
+                          │   eshkol         │  (compiler/runtime)
+                          └────────┬─────────┘
+                                   │ FFI bridge (opt-in)
+                ┌──────────────────┼──────────────────┐
+                │                  │                  │
+   ┌────────────▼────────┐ ┌───────▼────────┐ ┌───────▼─────────┐
+   │ eshkol-platform     │ │ qgt            │ │ semiclassical   │
+   │ (Metal stub now)    │ │ (45 kernels)   │ │ _qllm           │
+   └────────────┬────────┘ └───────┬────────┘ └───────┬─────────┘
+                │                  │                  │
+                └──────────────────┼──────────────────┘
+                                   │
+                          ┌────────▼─────────┐
+                          │   tensorcore     │  ← THIS
+                          └────────┬─────────┘
+                                   │  Metal API
+                          ┌────────▼─────────┐
+                          │  Apple GPU       │
+                          └──────────────────┘
+```
+
+After [ROADMAP.md](ROADMAP.md) §v0.4, the three sibling projects retire
+their bespoke Metal backends and consume one shared kernel library. The
+SF64 / Ozaki-II / FP24 / FP53 precision modes that today live inside
+`eshkol-platform/lib/backend/gpu/gpu_memory.mm` move into tensorcore as
+named dtypes.
+
+## Build
+
+```sh
+cmake -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j
+
+ctest --test-dir build --output-on-failure
+./build/bench/bench_gemm                             # TFLOPS sweep
+./build/bench/bench_attention                        # FlashAttention TFLOPS
+./build/bench/bench_inference_7b                     # Q4_0 7B decode harness
+./build/examples/hello_gemm                          # minimal C usage
+./build/examples/gguf_inspect model.gguf             # inspect a GGUF file
+./build/examples/gguf_inspect model.gguf --load-supported
+./build/examples/mesh_training_demo --inner 2 --outer 1
+./build/examples/mesh_training_demo --inner 2 --outer 1 --checkpoint
+```
+
+On M3 Max, fp16 simdgroup_matrix GEMM should land within ~10% of MLX's
+hand-tuned kernels (the v0.2 target). On M2 Ultra you should see
+~17 TFLOPS at 4096³.
+
+`bench_gemm` prints the median TFLOPS and the backend that served each
+call. If you don't see `simdgroup_matrix`, see
+**[docs/troubleshooting.md](docs/troubleshooting.md)**.
+
+## Install and link
+
+```sh
+cmake --install build --prefix /opt/tensorcore
+```
+
+The install carries all public headers, both libraries (static + shared), a
+CMake package config, and a pkg-config file. Metal builds additionally carry
+`tensorcore.metallib`:
+
+```cmake
+find_package(tensorcore CONFIG REQUIRED)
+target_link_libraries(my_app PRIVATE tensorcore::tensorcore_shared)
+```
+
+```sh
+export PKG_CONFIG_PATH=/opt/tensorcore/lib/pkgconfig
+cc main.c $(pkg-config --cflags --libs tensorcore) -o my_app
+```
+
+Python:
+
+```sh
+python3 -m pip install -e . --no-build-isolation
+# Contributors running the full Python correctness suite:
+python3 -m pip install -e '.[test]' --no-build-isolation
+export TENSORCORE_LIB=/opt/tensorcore/lib/libtensorcore.dylib
+python3 -c 'import tensorcore as tc; print(tc.version())'
+```
+
+The published Python wheel remains the Apple/Metal distribution. Native SDK
+archives are emitted for macOS and Linux as `.tar.gz` files and Windows as a
+`.zip`; all three contain the same C ABI and relocatable CMake package.
+
+Windows portable CPU builds use the checked-in PowerShell gate:
+
+```powershell
+./scripts/ci_windows_cpu.ps1
+```
+
+Complete integration guide: **[docs/integrating_tensorcore.md](docs/integrating_tensorcore.md)**.
+For a copyable out-of-tree project, see
+**[examples/native_sdk_consumer](examples/native_sdk_consumer)**.
+
+## Layout
+
+```
+tensorcore/
+├── include/tensorcore/   ← Public C ABI headers (stable across versions)
+├── lib/
+│   ├── core/             ← Device init, pipeline cache, buffer pool, autotune
+│   ├── ops/              ← gemm.mm, attention.mm, training.mm, conv.mm, quantized.mm
+│   ├── fallback/         ← MPS + Accelerate paths
+│   ├── tensorops/        ← Metal 4 / M5 TensorOps (SDK-gated)
+│   ├── distributed/      ← Single-host ring, portable GLOO TCP, TB5 stubs
+│   ├── io/               ← GGUF v3 reader
+│   └── c_api/            ← ABI shims
+├── kernels/metal/        ← .metal sources → default.metallib
+├── cmake/                ← compile_metallib.cmake, tensorcoreConfig.cmake.in, .pc.in
+├── tests/                ← CTest correctness, ABI, Python, and CPU-portability tests
+├── bench/                ← TFLOPS / tok/s harness
+├── examples/             ← hello_gemm, gguf_inspect, decode/training demos
+├── eshkol/               ← .esk bindings + FFI bridge for the Eshkol toolchain
+│                            (see [eshkol/bridge/INTEGRATION.md](eshkol/bridge/INTEGRATION.md)
+│                            for the drop-in steps)
+├── python/               ← ctypes Python binding (full ABI surface)
+└── docs/                 ← Architecture, API reference, ROADMAP, integration guides
+```
+
+## What's next (v0.2)
+
+- **Physical M5/Metal 4 qualification** on a clean release revision.
+- **HIP/chipStar and Ampere qualification** on declared, non-shared runners.
+- **20+ TFLOPS fp16 4096³ on M2 Ultra** via double-buffered K-loads + 128×128
+  tile retune.
+- **FlashAttention parity with MFA** (Br=64 for D=128 on Apple9+, K-block
+  early-exit pruning, split-K).
+- **Full mixed-precision training loop test** (small transformer block,
+  matched against PyTorch-MPS gradients).
+- **Broader CUDA mixed-precision training evidence across full transformer
+  loops and multi-host mesh runs.**
+- **M ≥ 4 quantized GEMV** so prefill works at scale.
+
+The honest "compete-with-NVIDIA" picture, the per-watt advantage, and the
+silicon-bound vs software-bound axes are all in
+**[ROADMAP.md](ROADMAP.md)**.
+
+## Documentation
+
+- **[0.1.23 release notes](docs/releases/0.1.23.md)** — qualified platform
+  matrix, ABI changes, upgrade instructions, artifacts, and limitations.
+- **[Public release privacy](docs/release_privacy.md)** — prohibited machine
+  and network data, safe placeholders, CI gate, and Git-history policy.
+- **[Full-capability campaign](docs/tensorcore_full_capability_campaign.md)** —
+  ICC-driven cross-repository ownership, decentralized-training baseline,
+  dependency waves, and fleet acceptance gates.
+- **[Beyond-SOTA research campaign](docs/research/TENSORCORE_BEYOND_SOTA_CAMPAIGN_2026-07-14.md)** —
+  primary-source comparators and falsifiable same-system frontier gates.
+- **[docs/](docs/)** — full documentation tree (architecture, API per
+  header, CUDA comparison, dtypes, every kernel area, GGUF, Python,
+  benchmarks, troubleshooting, ICC-grounded codebase audit).
+- **[ONBOARDING.md](ONBOARDING.md)** — 30-second tour for a new contributor.
+- **[CONTRIBUTING.md](CONTRIBUTING.md)** — how to add a kernel, add a
+  backend target, run the suites.
+- **[ROADMAP.md](ROADMAP.md)** — what's next and how confident we are.
+- **[CHANGELOG.md](CHANGELOG.md)** — what's already shipped, per
+  checkpoint.
+- **[SECURITY.md](SECURITY.md)** — threat model, supported versions,
+  how to report a vulnerability.
+- **[examples/README.md](examples/README.md)** — what each compilable
+  example (`hello_gemm`, `gguf_inspect`, `decode_step`, `training_step`,
+  `mesh_training_demo`) demonstrates.
+- **[tests/README.md](tests/README.md)** — what each default and
+  portable-CPU correctness test covers and the tolerance it enforces.
+- **[bench/README.md](bench/README.md)** — what each bench measures
+  (GEMM TFLOPS sweep, FlashAttention TFLOPS, 7B Q4_0 decode latency).
+
+### Cross-project substrate
+
+- **[docs/unified_substrate_roadmap.md](docs/unified_substrate_roadmap.md)** —
+  the coverage matrix showing which geometric / quantum / mesh ops
+  tensorcore exposes to the sibling projects (qLLM, Noesis,
+  tsotchke-chan, QGTL, moonlab) and what's still on the runway.
+- **[docs/cross_device_perf.md](docs/cross_device_perf.md)** —
+  measured GEMM / RMSnorm / SwiGLU / FlashAttention numbers on
+  M2 Ultra vs RTX 3090, plus remote-fetch transport ceilings.
+- **[bindings/rust/tensorcore-rs/README.md](bindings/rust/tensorcore-rs/README.md)**
+  — safe Rust wrapper around `libtensorcore.{dylib,so}` for
+  Rust-side consumers (12 cargo integration tests, all PASS).
+- **[bindings/swift/TensorCore/README.md](bindings/swift/TensorCore/README.md)**
+  — Swift Package Manager wrapper for Apple-platform consumers
+  (macOS / iOS / visionOS; 12 XCTest cases all PASS).
+- **[bindings/wasm/README.md](bindings/wasm/README.md)** —
+  Emscripten-built WebAssembly module for moonlab's browser-side
+  demo gallery (10 node smoke probes, all PASS).
+- **[evals/README.md](evals/README.md)** — adversarial operational
+  evals (dirty-worktree-recovery, stale-artifact-repair,
+  qwen-unavailable-degraded-mode, disk-pressure, fail-gate-surface,
+  new-development-suggestions; all 6 PASS).
+
+### ICC-grounded audits
+
+- **[docs/icc_audit_2026-06-27.md](docs/icc_audit_2026-06-27.md)** —
+  **current** ICC audit (post all-tiers sweep). 129/130 oracle
+  criteria PASS across 13 oracles; 6 language bindings; 0 contract
+  gaps; 0 audit-pattern findings; 0 orphan docs.
+- **[docs/icc_audit_2026-06-26.md](docs/icc_audit_2026-06-26.md)** —
+  prior audit (post-Phase-5; 91/92 PASS across 9 oracles).
+- **[docs/icc_audit_2026-06-25.md](docs/icc_audit_2026-06-25.md)** —
+  earlier audit (Phase 4 baseline), kept for trail / diff comparison.
+
+### Distributed inference notes
+
+- **[docs/kimi_10gbe_procurement.md](docs/kimi_10gbe_procurement.md)**
+  — 10 GbE NIC / cable procurement plan that lifts the per-link
+  ceiling above the 240 MB/s local-disk floor.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
+
+
+Documentation index: [INDEX.md](INDEX.md).
+
+The [branch map](docs/BRANCH_MAP_20261003.md) identifies implementation and review branches beyond the release described above.
