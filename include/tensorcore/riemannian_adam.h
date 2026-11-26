@@ -101,6 +101,40 @@ tc_status_t tc_riemannian_adam_step_euclidean(tc_context* ctx,
                                                float bias_correction1,
                                                float bias_correction2);
 
+/* Fused RiemannianAdam step on the Lorentz hyperboloid L^D_c (time coordinate
+ * derived as x_t = sqrt(1/c + ||x_s||^2), unbounded chart — zero Poincare
+ * boundary clamp and zero 2.5e-31 gradient annihilation!).
+ *   params, grads, m : [N, D] fp32 space-like coordinates / tangent momentum
+ *   v                : [N, D] fp32 (row 0 lane v[n*D] stores scalar Riemannian
+ *                      second moment; full [N, D] accepted for buffer parity)
+ *   c                : positive curvature magnitude (> 0)
+ *   max_step_norm    : > 0 clamps ||Delta||_L to trust-region radius (<= 0 off)
+ */
+tc_status_t tc_riemannian_adam_step_lorentz(tc_context* ctx,
+                                             tc_buffer* params,
+                                             const tc_buffer* grads,
+                                             tc_buffer* m, tc_buffer* v,
+                                             int N, int D, float c,
+                                             float lr, float beta1, float beta2,
+                                             float eps, float weight_decay,
+                                             float max_step_norm,
+                                             float bias_correction1,
+                                             float bias_correction2);
+
+/* Fused Stiefel / Muon RiemannianAdam step on row-orthonormal matrices
+ * W in St(N, D) with W W^T = I_N (requires N <= D). Uses exact tangent-space
+ * projection G_tan = G - 0.5 * (G W^T + W G^T) W and 5-step Newton-Schulz
+ * polar retraction W_new = polar(W - lr * step). */
+tc_status_t tc_riemannian_adam_step_stiefel(tc_context* ctx,
+                                             tc_buffer* params,
+                                             const tc_buffer* grads,
+                                             tc_buffer* m, tc_buffer* v,
+                                             int N, int D,
+                                             float lr, float beta1, float beta2,
+                                             float eps, float weight_decay,
+                                             float bias_correction1,
+                                             float bias_correction2);
+
 /* ----------------------------------------------------------------------- *
  * Off-manifold telemetry.
  *
@@ -171,6 +205,18 @@ tc_status_t tc_riemannian_adam_step_sphere_reference(
         float bias_correction1, float bias_correction2);
 
 tc_status_t tc_riemannian_adam_step_euclidean_reference(
+        tc_context* ctx, tc_buffer* params, const tc_buffer* grads,
+        tc_buffer* m, tc_buffer* v, int N, int D,
+        float lr, float beta1, float beta2, float eps, float weight_decay,
+        float bias_correction1, float bias_correction2);
+
+tc_status_t tc_riemannian_adam_step_lorentz_reference(
+        tc_context* ctx, tc_buffer* params, const tc_buffer* grads,
+        tc_buffer* m, tc_buffer* v, int N, int D, float c,
+        float lr, float beta1, float beta2, float eps, float weight_decay,
+        float max_step_norm, float bias_correction1, float bias_correction2);
+
+tc_status_t tc_riemannian_adam_step_stiefel_reference(
         tc_context* ctx, tc_buffer* params, const tc_buffer* grads,
         tc_buffer* m, tc_buffer* v, int N, int D,
         float lr, float beta1, float beta2, float eps, float weight_decay,

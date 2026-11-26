@@ -43,6 +43,11 @@ extern "C" int tc_cuda_riemannian_adam_step_euclidean(
         void* params, const void* grads, void* m, void* v,
         int N, int D, float lr, float beta1, float beta2,
         float eps, float weight_decay, float bc1, float bc2);
+extern "C" int tc_cuda_riemannian_adam_step_lorentz(
+        void* params, const void* grads, void* m, void* v,
+        int N, int D, float c, float lr, float beta1, float beta2,
+        float eps, float weight_decay, float max_step_norm,
+        float bc1, float bc2);
 extern "C" int tc_cuda_ptr_is_device_only(const void* p);
 extern "C" int tc_cuda_ptr_is_device_addressable(const void* p);
 #endif
@@ -535,5 +540,274 @@ extern "C" tc_status_t tc_riemannian_adam_step_euclidean(
         weight_decay, bias_correction1, bias_correction2);
     if (s != TC_OK) return s;
     return tc_record_dispatch("tc_riemannian_adam_step_euclidean",
+                              TC_BACKEND_PORTABLE_CPU, TC_OK);
+}
+
+extern "C" tc_status_t tc_riemannian_adam_step_lorentz_reference(
+        tc_context* ctx,
+        tc_buffer* params, const tc_buffer* grads,
+        tc_buffer* m, tc_buffer* v,
+        int N, int D, float c_f,
+        float lr_f, float beta1_f, float beta2_f,
+        float eps_f, float weight_decay_f, float max_step_norm_f,
+        float bc1_f, float bc2_f) {
+    if (c_f <= 0.0f || bc1_f <= 0.0f || bc2_f <= 0.0f || eps_f <= 0.0f)
+        return TC_ERR_INVALID_ARG;
+    tc_status_t s = validate_quad(ctx, params, grads, m, v, N, D);
+    if (s != TC_OK) return s;
+
+    void *Pp = nullptr, *Gp = nullptr, *Mp = nullptr, *Vp = nullptr;
+    tc_buffer_map(params, &Pp); tc_buffer_map((tc_buffer*)grads, &Gp);
+    tc_buffer_map(m, &Mp);      tc_buffer_map(v, &Vp);
+    float* P = (float*)Pp; const float* G = (const float*)Gp;
+    float* M = (float*)Mp; float* V = (float*)Vp;
+
+    const double c = (double)c_f;
+    const double sc = std::sqrt(c);
+    const double lr = (double)lr_f;
+    const double beta1 = (double)beta1_f;
+    const double beta2 = (double)beta2_f;
+    const double eps = (double)eps_f;
+    const double wd = (double)weight_decay_f;
+    const double max_step = (double)max_step_norm_f;
+    const double bc1 = (double)bc1_f;
+    const double bc2 = (double)bc2_f;
+
+#if defined(_OPENMP)
+    #pragma omp parallel for schedule(static) if (N > 1)
+#endif
+    for (int n = 0; n < N; ++n) {
+        float* x = P + (size_t)n * D;
+        const float* g = G + (size_t)n * D;
+        float* mr = M + (size_t)n * D;
+        float* vr = V + (size_t)n * D;
+
+        double x2 = 0.0, g2 = 0.0, xg = 0.0;
+        for (int d = 0; d < D; ++d) {
+            const double xv = (double)x[d];
+            const double gv = (double)g[d] + wd * xv;
+            x2 += xv * xv;
+            g2 += gv * gv;
+            xg += xv * gv;
+        }
+        const double x_t = std::sqrt(x2 + 1.0 / c);
+        const double u_norm2 = g2 + c * xg * xg;
+        const double v_new = beta2 * (double)vr[0] + (1.0 - beta2) * u_norm2;
+        vr[0] = (float)v_new;
+        const double step_scale = -lr / ((std::sqrt(v_new / bc2) + eps) * bc1);
+
+        double m2 = 0.0, xm = 0.0;
+        for (int d = 0; d < D; ++d) {
+            const double xv = (double)x[d];
+            const double gv = (double)g[d] + wd * xv;
+            const double u_i = gv + (c * xg) * xv;
+            const double m_i = beta1 * (double)mr[d] + (1.0 - beta1) * u_i;
+            mr[d] = (float)m_i;
+            m2 += m_i * m_i;
+            xm += xv * m_i;
+        }
+        const double m_t = xm / x_t;
+        double m_norm2 = m2 - m_t * m_t;
+        if (m_norm2 < 0.0) m_norm2 = 0.0;
+        const double m_norm = std::sqrt(m_norm2);
+
+        double eff_scale = step_scale;
+        double delta_norm = std::fabs(step_scale) * m_norm;
+        if (max_step > 0.0 && delta_norm > max_step && delta_norm > 0.0) {
+            eff_scale *= (max_step / delta_norm);
+            delta_norm = max_step;
+        }
+
+        const double su = c * delta_norm * delta_norm;
+        double ch, shc;
+        if (su < 1e-4) {
+            ch = 1.0 + su * (0.5 + su * (1.0 / 24.0 + su / 720.0));
+            shc = 1.0 + su * (1.0 / 6.0 + su * (1.0 / 120.0 + su / 5040.0));
+        } else {
+            const double th = sc * delta_norm;
+            ch = std::cosh(th);
+            shc = std::sinh(th) / th;
+        }
+        const double pt_coef = (c * shc * (eff_scale * m_norm2)) / (1.0 + ch);
+
+        for (int d = 0; d < D; ++d) {
+            const double xv = (double)x[d];
+            const double m_i = (double)mr[d];
+            const double x_new_i = ch * xv + shc * (eff_scale * m_i);
+            const double m_pt_i = m_i + pt_coef * (xv + x_new_i);
+            x[d] = (float)x_new_i;
+            mr[d] = (float)m_pt_i;
+        }
+    }
+    return TC_OK;
+}
+
+extern "C" tc_status_t tc_riemannian_adam_step_lorentz(
+        tc_context* ctx,
+        tc_buffer* params, const tc_buffer* grads,
+        tc_buffer* m, tc_buffer* v,
+        int N, int D, float c,
+        float lr, float beta1, float beta2,
+        float eps, float weight_decay, float max_step_norm,
+        float bias_correction1, float bias_correction2) {
+    if (c <= 0.0f || bias_correction1 <= 0.0f || bias_correction2 <= 0.0f || eps <= 0.0f)
+        return TC_ERR_INVALID_ARG;
+    tc_status_t s = validate_quad(ctx, params, grads, m, v, N, D);
+    if (s != TC_OK) return s;
+#if defined(TC_ENABLE_CUDA)
+    void *pp = nullptr, *gp = nullptr, *mp = nullptr, *vp = nullptr;
+    if (cuda_ready(params, grads, m, v, &pp, &gp, &mp, &vp)) {
+        const int rc = tc_cuda_riemannian_adam_step_lorentz(
+            pp, gp, mp, vp, N, D, c, lr, beta1, beta2, eps, weight_decay,
+            max_step_norm, bias_correction1, bias_correction2);
+        if (rc == 0) {
+            return tc_record_dispatch("tc_riemannian_adam_step_lorentz",
+                                      TC_BACKEND_CUDA, TC_OK);
+        }
+        if (rc < 0) return TC_ERR_INTERNAL;
+    }
+    if (pp && any_device_only(pp, gp, mp, vp)) {
+        return TC_ERR_NO_DEVICE;
+    }
+#endif
+    s = tc_riemannian_adam_step_lorentz_reference(
+        ctx, params, grads, m, v, N, D, c, lr, beta1, beta2, eps,
+        weight_decay, max_step_norm, bias_correction1, bias_correction2);
+    if (s != TC_OK) return s;
+    return tc_record_dispatch("tc_riemannian_adam_step_lorentz",
+                              TC_BACKEND_PORTABLE_CPU, TC_OK);
+}
+
+extern "C" tc_status_t tc_riemannian_adam_step_stiefel_reference(
+        tc_context* ctx,
+        tc_buffer* params, const tc_buffer* grads,
+        tc_buffer* m, tc_buffer* v,
+        int N, int D,
+        float lr_f, float beta1_f, float beta2_f,
+        float eps_f, float weight_decay_f,
+        float bc1_f, float bc2_f) {
+    if (N <= 0 || D <= 0 || N > D || bc1_f <= 0.0f || bc2_f <= 0.0f || eps_f <= 0.0f)
+        return TC_ERR_INVALID_ARG;
+    tc_status_t s = validate_quad(ctx, params, grads, m, v, N, D);
+    if (s != TC_OK) return s;
+
+    void *Pp = nullptr, *Gp = nullptr, *Mp = nullptr, *Vp = nullptr;
+    tc_buffer_map(params, &Pp); tc_buffer_map((tc_buffer*)grads, &Gp);
+    tc_buffer_map(m, &Mp);      tc_buffer_map(v, &Vp);
+    float* W = (float*)Pp; const float* G = (const float*)Gp;
+    float* M = (float*)Mp; float* V = (float*)Vp;
+
+    const double lr = (double)lr_f, beta1 = (double)beta1_f, beta2 = (double)beta2_f;
+    const double eps = (double)eps_f, wd = (double)weight_decay_f;
+    const double bc1 = (double)bc1_f, bc2 = (double)bc2_f;
+
+    try {
+        /* 1. Stiefel tangent projection for row-orthonormal W (W W^T = I_N):
+         *    sym = 0.5 * (G W^T + W G^T) in R^{N x N}
+         *    G_tan = G - sym * W */
+        std::vector<double> sym((size_t)N * N, 0.0);
+        for (int i = 0; i < N; ++i) {
+            for (int j = i; j < N; ++j) {
+                double gwt = 0.0, wgt = 0.0;
+                for (int k = 0; k < D; ++k) {
+                    gwt += (double)G[(size_t)i * D + k] * (double)W[(size_t)j * D + k];
+                    wgt += (double)W[(size_t)i * D + k] * (double)G[(size_t)j * D + k];
+                }
+                const double val = 0.5 * (gwt + wgt);
+                sym[(size_t)i * N + j] = val;
+                sym[(size_t)j * N + i] = val;
+            }
+        }
+
+        std::vector<double> U((size_t)N * D, 0.0);
+        double frob_u2 = 0.0;
+        for (int i = 0; i < N; ++i) {
+            for (int k = 0; k < D; ++k) {
+                double corr = 0.0;
+                for (int j = 0; j < N; ++j) {
+                    corr += sym[(size_t)i * N + j] * (double)W[(size_t)j * D + k];
+                }
+                const size_t idx = (size_t)i * D + k;
+                const double gt = (double)G[idx] - corr;
+                const double m_new = beta1 * (double)M[idx] + (1.0 - beta1) * gt;
+                const double v_new = beta2 * (double)V[idx] + (1.0 - beta2) * gt * gt;
+                M[idx] = (float)m_new;
+                V[idx] = (float)v_new;
+                const double upd = (m_new / bc1) / (std::sqrt(v_new / bc2) + eps) + wd * (double)W[idx];
+                const double u_ik = (double)W[idx] - lr * upd;
+                U[idx] = u_ik;
+                frob_u2 += u_ik * u_ik;
+            }
+        }
+
+        /* 2. Polar retraction onto St(N, D) via scaled Newton-Schulz iteration:
+         *    U <- 0.5 * (3 I - U U^T) * U  (converges quadratically to U U^T = I_N) */
+        const double scale = std::sqrt(frob_u2 / (double)N);
+        if (scale > 1.0) {
+            const double inv_s = 1.0 / scale;
+            for (double& x : U) x *= inv_s;
+        }
+        std::vector<double> Gmat((size_t)N * N, 0.0);
+        std::vector<double> Unext((size_t)N * D, 0.0);
+        for (int iter = 0; iter < 6; ++iter) {
+            for (int i = 0; i < N; ++i) {
+                for (int j = i; j < N; ++j) {
+                    double acc = 0.0;
+                    for (int k = 0; k < D; ++k) acc += U[(size_t)i * D + k] * U[(size_t)j * D + k];
+                    const double v_ij = (i == j ? 1.5 : 0.0) - 0.5 * acc;
+                    Gmat[(size_t)i * N + j] = v_ij;
+                    Gmat[(size_t)j * N + i] = v_ij;
+                }
+            }
+            for (int i = 0; i < N; ++i) {
+                for (int k = 0; k < D; ++k) {
+                    double acc = 0.0;
+                    for (int j = 0; j < N; ++j) acc += Gmat[(size_t)i * N + j] * U[(size_t)j * D + k];
+                    Unext[(size_t)i * D + k] = acc;
+                }
+            }
+            U.swap(Unext);
+        }
+
+        /* 3. Commit retracted W and project momentum M into T_{W_new} St(N, D) */
+        for (size_t idx = 0; idx < (size_t)N * D; ++idx) W[idx] = (float)U[idx];
+        for (int i = 0; i < N; ++i) {
+            for (int j = i; j < N; ++j) {
+                double mwt = 0.0, wmt = 0.0;
+                for (int k = 0; k < D; ++k) {
+                    mwt += (double)M[(size_t)i * D + k] * U[(size_t)j * D + k];
+                    wmt += U[(size_t)i * D + k] * (double)M[(size_t)j * D + k];
+                }
+                const double val = 0.5 * (mwt + wmt);
+                sym[(size_t)i * N + j] = val;
+                sym[(size_t)j * N + i] = val;
+            }
+        }
+        for (int i = 0; i < N; ++i) {
+            for (int k = 0; k < D; ++k) {
+                double corr = 0.0;
+                for (int j = 0; j < N; ++j) corr += sym[(size_t)i * N + j] * U[(size_t)j * D + k];
+                M[(size_t)i * D + k] = (float)((double)M[(size_t)i * D + k] - corr);
+            }
+        }
+        return TC_OK;
+    } catch (...) {
+        return TC_ERR_ALLOC;
+    }
+}
+
+extern "C" tc_status_t tc_riemannian_adam_step_stiefel(
+        tc_context* ctx,
+        tc_buffer* params, const tc_buffer* grads,
+        tc_buffer* m, tc_buffer* v,
+        int N, int D,
+        float lr, float beta1, float beta2,
+        float eps, float weight_decay,
+        float bias_correction1, float bias_correction2) {
+    tc_status_t s = tc_riemannian_adam_step_stiefel_reference(
+        ctx, params, grads, m, v, N, D, lr, beta1, beta2, eps,
+        weight_decay, bias_correction1, bias_correction2);
+    if (s != TC_OK) return s;
+    return tc_record_dispatch("tc_riemannian_adam_step_stiefel",
                               TC_BACKEND_PORTABLE_CPU, TC_OK);
 }

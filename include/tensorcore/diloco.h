@@ -372,6 +372,45 @@ uint64_t tc_diloco_inner_steps_completed(const tc_diloco_ctx* d);
 double   tc_diloco_last_outer_step_seconds(const tc_diloco_ctx* d);
 double   tc_diloco_last_outer_bytes_sent(const tc_diloco_ctx* d);
 
+/* ------------------------------------------------------------------------
+ * Riemannian Tangent-Space DiLoCo & Real Low-Bit Wire Compression Codecs
+ *
+ * Curved parameters living on the Lorentz hyperboloid L^D_c cannot be
+ * averaged via Euclidean (theta_local - theta_anchor) without leaving the
+ * manifold. These primitives compute exact tangent-space pseudo-gradients
+ * Delta_k = log_{anchor}^c(local_k) in T_{anchor} L^D_c prior to WAN
+ * allreduce, and apply the averaged outer tangent step via exact
+ * exponential retraction theta_new = exp_{anchor}^c(outer_lr * mean_Delta).
+ * ------------------------------------------------------------------------ */
+tc_status_t tc_diloco_lorentz_log_delta_f32(const float* anchor_s,
+                                            const float* local_s,
+                                            float* tangent_delta_s,
+                                            int N, int D, float c);
+
+tc_status_t tc_diloco_lorentz_exp_apply_f32(const float* anchor_s,
+                                            const float* tangent_delta_s,
+                                            float* out_s,
+                                            int N, int D, float c,
+                                            float outer_lr);
+
+/* Real per-tensor scaled FP8 E4M3 wire compression (4x bandwidth reduction):
+ * layout = [float32 abs_scale][N bytes signed E4M3 codes]. */
+size_t      tc_diloco_fp8_packed_size(size_t n);
+tc_status_t tc_diloco_fp8_pack(const float* src, size_t n,
+                               void* out_buf, size_t out_cap,
+                               size_t* out_written);
+tc_status_t tc_diloco_fp8_unpack(const void* packed, size_t packed_size,
+                                 float* dst, size_t n);
+
+/* Real SignSGD 1-bit + mean-|x| scale wire compression (~32x reduction):
+ * layout = [float32 mean_abs_scale][ceil(N/8) sign bit bytes]. */
+size_t      tc_diloco_signsgd_packed_size(size_t n);
+tc_status_t tc_diloco_signsgd_pack(const float* src, size_t n,
+                                   void* out_buf, size_t out_cap,
+                                   size_t* out_written);
+tc_status_t tc_diloco_signsgd_unpack(const void* packed, size_t packed_size,
+                                     float* dst, size_t n);
+
 #ifdef __cplusplus
 }
 #endif

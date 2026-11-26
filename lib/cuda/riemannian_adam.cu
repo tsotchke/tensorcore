@@ -597,3 +597,120 @@ extern "C" TC_CUDA_INTERNAL int tc_cuda_riemannian_adam_step_euclidean(
         bias_correction1, bias_correction2);
     return finish("cuda_riemannian_adam_euclidean");
 }
+
+namespace {
+
+__device__ inline double row_sum_f64(double v, double* ws) {
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        v += __shfl_xor_sync(0xFFFFFFFFu, v, off);
+    }
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    if (lane == 0) ws[warp] = v;
+    __syncthreads();
+    const int n_warps = (blockDim.x + 31) >> 5;
+    double total = 0.0;
+    for (int i = 0; i < n_warps; ++i) total += ws[i];
+    __syncthreads();
+    return total;
+}
+
+__global__ void riemannian_adam_lorentz_kernel(
+        float* __restrict__ params,
+        const float* __restrict__ grads,
+        float* __restrict__ m,
+        float* __restrict__ v,
+        int D, double c,
+        double lr, double beta1, double beta2,
+        double eps, double weight_decay, double max_step_norm,
+        double bc1, double bc2) {
+    __shared__ double ws[32];
+    const size_t row = (size_t)blockIdx.x * (size_t)D;
+    float* __restrict__ x = params + row;
+    const float* __restrict__ g = grads + row;
+    float* __restrict__ mr = m + row;
+    float* __restrict__ vr = v + row;
+
+    double x2_loc = 0.0, g2_loc = 0.0, xg_loc = 0.0;
+    for (int d = threadIdx.x; d < D; d += blockDim.x) {
+        const double xv = (double)x[d];
+        const double gv = (double)g[d] + weight_decay * xv;
+        x2_loc += xv * xv;
+        g2_loc += gv * gv;
+        xg_loc += xv * gv;
+    }
+    const double x2 = row_sum_f64(x2_loc, ws);
+    const double g2 = row_sum_f64(g2_loc, ws);
+    const double xg = row_sum_f64(xg_loc, ws);
+
+    const double sc = sqrt(c);
+    const double x_t = sqrt(x2 + 1.0 / c);
+    const double u_norm2 = g2 + c * xg * xg;
+    const double v_new = beta2 * (double)vr[0] + (1.0 - beta2) * u_norm2;
+    if (threadIdx.x == 0) vr[0] = (float)v_new;
+    const double step_scale = -lr / ((sqrt(v_new / bc2) + eps) * bc1);
+
+    double m2_loc = 0.0, xm_loc = 0.0;
+    for (int d = threadIdx.x; d < D; d += blockDim.x) {
+        const double xv = (double)x[d];
+        const double gv = (double)g[d] + weight_decay * xv;
+        const double u_i = gv + (c * xg) * xv;
+        const double m_i = beta1 * (double)mr[d] + (1.0 - beta1) * u_i;
+        mr[d] = (float)m_i;
+        m2_loc += m_i * m_i;
+        xm_loc += xv * m_i;
+    }
+    const double m2 = row_sum_f64(m2_loc, ws);
+    const double xm = row_sum_f64(xm_loc, ws);
+    const double m_t = xm / x_t;
+    double m_norm2 = m2 - m_t * m_t;
+    if (m_norm2 < 0.0) m_norm2 = 0.0;
+    const double m_norm = sqrt(m_norm2);
+
+    double eff_scale = step_scale;
+    double delta_norm = fabs(step_scale) * m_norm;
+    if (max_step_norm > 0.0 && delta_norm > max_step_norm && delta_norm > 0.0) {
+        eff_scale *= (max_step_norm / delta_norm);
+        delta_norm = max_step_norm;
+    }
+
+    const double su = c * delta_norm * delta_norm;
+    double ch, shc;
+    if (su < 1e-4) {
+        ch = 1.0 + su * (0.5 + su * (1.0 / 24.0 + su / 720.0));
+        shc = 1.0 + su * (1.0 / 6.0 + su * (1.0 / 120.0 + su / 5040.0));
+    } else {
+        const double th = sc * delta_norm;
+        ch = cosh(th);
+        shc = sinh(th) / th;
+    }
+    const double pt_coef = (c * shc * (eff_scale * m_norm2)) / (1.0 + ch);
+
+    for (int d = threadIdx.x; d < D; d += blockDim.x) {
+        const double xv = (double)x[d];
+        const double m_i = (double)mr[d];
+        const double x_new_i = ch * xv + shc * (eff_scale * m_i);
+        const double m_pt_i = m_i + pt_coef * (xv + x_new_i);
+        x[d] = (float)x_new_i;
+        mr[d] = (float)m_pt_i;
+    }
+}
+
+}  /* namespace */
+
+extern "C" TC_CUDA_INTERNAL int tc_cuda_riemannian_adam_step_lorentz(
+        void* params, const void* grads, void* m, void* v,
+        int N, int D, float c,
+        float lr, float beta1, float beta2,
+        float eps, float weight_decay, float max_step_norm,
+        float bias_correction1, float bias_correction2) {
+    if (!params || !grads || !m || !v || N <= 0 || D <= 0 || c <= 0.0f) return kCudaError;
+    if (!all_device_addressable4(params, grads, m, v)) return kCudaUnsupported;
+    riemannian_adam_lorentz_kernel<<<N, block_for_dim(D)>>>(
+        (float*)params, (const float*)grads, (float*)m, (float*)v,
+        D, (double)c, (double)lr, (double)beta1, (double)beta2,
+        (double)eps, (double)weight_decay, (double)max_step_norm,
+        (double)bias_correction1, (double)bias_correction2);
+    return finish("cuda_riemannian_adam_lorentz");
+}

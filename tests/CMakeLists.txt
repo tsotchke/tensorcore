@@ -96,6 +96,7 @@ set(TC_BACKEND_INDEPENDENT_TESTS
     test_riemannian_adam
     test_riemannian_offmanifold
     test_riemannian_adam_parity
+    test_lorentz_stiefel_riemannian_diloco
 )
 foreach(t IN LISTS TC_BACKEND_INDEPENDENT_TESTS)
     add_executable(${t} ${t}.c)

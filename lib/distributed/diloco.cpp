@@ -1823,3 +1823,227 @@ extern "C" double tc_diloco_last_outer_step_seconds(const tc_diloco_ctx* d) {
 extern "C" double tc_diloco_last_outer_bytes_sent(const tc_diloco_ctx* d) {
     return d ? d->last_outer_bytes.load(std::memory_order_relaxed) : 0.0;
 }
+
+/* ------------------------------------------------------------------------
+ * Riemannian Tangent-Space Lorentz DiLoCo & Real FP8 / SignSGD Codecs
+ * ------------------------------------------------------------------------ */
+
+extern "C" tc_status_t tc_diloco_lorentz_log_delta_f32(
+        const float* anchor_s,
+        const float* local_s,
+        float* tangent_delta_s,
+        int N, int D, float c_f) {
+    if (!anchor_s || !local_s || !tangent_delta_s || N <= 0 || D <= 0 || c_f <= 0.0f) {
+        return TC_ERR_INVALID_ARG;
+    }
+    const double c = (double)c_f;
+    const double inv_c = 1.0 / c;
+    const double sc = std::sqrt(c);
+
+    for (int n = 0; n < N; ++n) {
+        const float* x = anchor_s + (size_t)n * D;
+        const float* y = local_s + (size_t)n * D;
+        float* out = tangent_delta_s + (size_t)n * D;
+
+        double x2 = 0.0, y2 = 0.0, ds2 = 0.0;
+        for (int d = 0; d < D; ++d) {
+            const double xv = (double)x[d];
+            const double yv = (double)y[d];
+            const double diff = xv - yv;
+            x2 += xv * xv;
+            y2 += yv * yv;
+            ds2 += diff * diff;
+        }
+        const double x_t = std::sqrt(inv_c + x2);
+        const double y_t = std::sqrt(inv_c + y2);
+        const double dt = x_t - y_t;
+        /* Cancellation-free w = c*(||x_s - y_s||^2 - (x_t - y_t)^2) = 2*(cosh(theta) - 1) >= 0 */
+        double w = c * (ds2 - dt * dt);
+        if (w < 0.0) w = 0.0;
+        const double alpha = 1.0 + 0.5 * w; /* = -c * <x, y>_L >= 1 */
+
+        /* log_x^c(y) = (theta / sinh(theta)) * (y - alpha * x)
+         * where theta = 2 * asinh(sqrt(w) / 2), sinh(theta) = sqrt(w * (1 + w/4)). */
+        double coeff = 1.0;
+        if (w < 1e-6) {
+            /* theta^2 ~= w -> theta/sinh(theta) = 1 - theta^2/6 + 7*theta^4/360 */
+            coeff = 1.0 - w / 6.0 + (7.0 / 360.0) * w * w;
+        } else {
+            const double th = 2.0 * std::asinh(0.5 * std::sqrt(w));
+            const double sh = std::sqrt(w * (1.0 + 0.25 * w));
+            coeff = th / sh;
+        }
+        (void)sc;
+        for (int d = 0; d < D; ++d) {
+            out[d] = (float)(coeff * ((double)y[d] - alpha * (double)x[d]));
+        }
+    }
+    return TC_OK;
+}
+
+extern "C" tc_status_t tc_diloco_lorentz_exp_apply_f32(
+        const float* anchor_s,
+        const float* tangent_delta_s,
+        float* out_s,
+        int N, int D, float c_f,
+        float outer_lr_f) {
+    if (!anchor_s || !tangent_delta_s || !out_s || N <= 0 || D <= 0 || c_f <= 0.0f) {
+        return TC_ERR_INVALID_ARG;
+    }
+    const double c = (double)c_f;
+    const double inv_c = 1.0 / c;
+    const double sc = std::sqrt(c);
+    const double lr = (double)outer_lr_f;
+
+    for (int n = 0; n < N; ++n) {
+        const float* x = anchor_s + (size_t)n * D;
+        const float* v = tangent_delta_s + (size_t)n * D;
+        float* out = out_s + (size_t)n * D;
+
+        double x2 = 0.0, v2 = 0.0, xv_dot = 0.0;
+        for (int d = 0; d < D; ++d) {
+            const double xd = (double)x[d];
+            const double vd = lr * (double)v[d];
+            x2 += xd * xd;
+            v2 += vd * vd;
+            xv_dot += xd * vd;
+        }
+        const double x_t = std::sqrt(inv_c + x2);
+        const double v_t = xv_dot / x_t;
+        double v_norm2 = v2 - v_t * v_t;
+        if (v_norm2 < 0.0) v_norm2 = 0.0;
+        const double su = c * v_norm2;
+
+        double ch, shc;
+        if (su < 1e-4) {
+            ch = 1.0 + su * (0.5 + su * (1.0 / 24.0 + su / 720.0));
+            shc = 1.0 + su * (1.0 / 6.0 + su * (1.0 / 120.0 + su / 5040.0));
+        } else {
+            const double th = sc * std::sqrt(v_norm2);
+            ch = std::cosh(th);
+            shc = std::sinh(th) / th;
+        }
+        for (int d = 0; d < D; ++d) {
+            out[d] = (float)(ch * (double)x[d] + shc * (lr * (double)v[d]));
+        }
+    }
+    return TC_OK;
+}
+
+/* Signed symmetric E4M3-inspired FP8 (4-bit exponent bias 7, 3-bit mantissa, max 448.0). */
+static uint8_t quant_fp8_e4m3(float x) {
+    if (x == 0.0f) return 0u;
+    const uint8_t sign = (x < 0.0f) ? 0x80u : 0x00u;
+    float ax = std::fabs(x);
+    if (ax > 448.0f) ax = 448.0f;
+    if (ax < (1.0f / 512.0f)) return sign;
+    int e = 0;
+    float m = std::frexp(ax, &e); /* ax = m * 2^e, m in [0.5, 1) */
+    int exp_bits = (e - 1) + 7;
+    if (exp_bits <= 0) {
+        int sub = (int)std::lrint(ax * 512.0f);
+        if (sub < 0) sub = 0;
+        if (sub > 7) sub = 7;
+        return (uint8_t)(sign | (uint8_t)sub);
+    }
+    if (exp_bits > 15) exp_bits = 15;
+    int mant = (int)std::lrint((m * 2.0f - 1.0f) * 8.0f);
+    if (mant >= 8) { mant = 0; if (exp_bits < 15) exp_bits++; else mant = 6; }
+    if (exp_bits == 15 && mant > 6) mant = 6; /* avoid E4M3 NaN 0x7F */
+    return (uint8_t)(sign | ((uint8_t)exp_bits << 3) | (uint8_t)mant);
+}
+
+static float dequant_fp8_e4m3(uint8_t code) {
+    const float sgn = (code & 0x80u) ? -1.0f : 1.0f;
+    const int exp_bits = (code >> 3) & 0x0Fu;
+    const int mant = code & 0x07u;
+    if (exp_bits == 0) {
+        return sgn * ((float)mant / 512.0f);
+    }
+    const float val = (1.0f + (float)mant / 8.0f) * std::ldexp(1.0f, exp_bits - 7);
+    return sgn * val;
+}
+
+extern "C" size_t tc_diloco_fp8_packed_size(size_t n) {
+    return sizeof(float) + n;
+}
+
+extern "C" tc_status_t tc_diloco_fp8_pack(
+        const float* src, size_t n,
+        void* out_buf, size_t out_cap, size_t* out_written) {
+    if (!src || !out_buf || !out_written || n == 0) return TC_ERR_INVALID_ARG;
+    const size_t req = tc_diloco_fp8_packed_size(n);
+    if (out_cap < req) return TC_ERR_INVALID_ARG;
+    float max_abs = 0.0f;
+    for (size_t i = 0; i < n; ++i) {
+        const float a = std::fabs(src[i]);
+        if (a > max_abs) max_abs = a;
+    }
+    const float scale = (max_abs > 1e-30f) ? (max_abs / 448.0f) : 1.0f;
+    const float inv_scale = 1.0f / scale;
+    uint8_t* p = (uint8_t*)out_buf;
+    std::memcpy(p, &scale, sizeof(float));
+    uint8_t* codes = p + sizeof(float);
+    for (size_t i = 0; i < n; ++i) {
+        codes[i] = quant_fp8_e4m3(src[i] * inv_scale);
+    }
+    *out_written = req;
+    return TC_OK;
+}
+
+extern "C" tc_status_t tc_diloco_fp8_unpack(
+        const void* packed, size_t packed_size,
+        float* dst, size_t n) {
+    if (!packed || !dst || n == 0 || packed_size < tc_diloco_fp8_packed_size(n)) {
+        return TC_ERR_INVALID_ARG;
+    }
+    const uint8_t* p = (const uint8_t*)packed;
+    float scale = 1.0f;
+    std::memcpy(&scale, p, sizeof(float));
+    const uint8_t* codes = p + sizeof(float);
+    for (size_t i = 0; i < n; ++i) {
+        dst[i] = dequant_fp8_e4m3(codes[i]) * scale;
+    }
+    return TC_OK;
+}
+
+extern "C" size_t tc_diloco_signsgd_packed_size(size_t n) {
+    return sizeof(float) + ((n + 7u) / 8u);
+}
+
+extern "C" tc_status_t tc_diloco_signsgd_pack(
+        const float* src, size_t n,
+        void* out_buf, size_t out_cap, size_t* out_written) {
+    if (!src || !out_buf || !out_written || n == 0) return TC_ERR_INVALID_ARG;
+    const size_t req = tc_diloco_signsgd_packed_size(n);
+    if (out_cap < req) return TC_ERR_INVALID_ARG;
+    double abs_sum = 0.0;
+    for (size_t i = 0; i < n; ++i) abs_sum += std::fabs((double)src[i]);
+    const float mean_abs = (float)(abs_sum / (double)n);
+    uint8_t* p = (uint8_t*)out_buf;
+    std::memcpy(p, &mean_abs, sizeof(float));
+    uint8_t* bits = p + sizeof(float);
+    std::memset(bits, 0, (n + 7u) / 8u);
+    for (size_t i = 0; i < n; ++i) {
+        if (src[i] >= 0.0f) bits[i >> 3] |= (uint8_t)(1u << (i & 7u));
+    }
+    *out_written = req;
+    return TC_OK;
+}
+
+extern "C" tc_status_t tc_diloco_signsgd_unpack(
+        const void* packed, size_t packed_size,
+        float* dst, size_t n) {
+    if (!packed || !dst || n == 0 || packed_size < tc_diloco_signsgd_packed_size(n)) {
+        return TC_ERR_INVALID_ARG;
+    }
+    const uint8_t* p = (const uint8_t*)packed;
+    float mean_abs = 0.0f;
+    std::memcpy(&mean_abs, p, sizeof(float));
+    const uint8_t* bits = p + sizeof(float);
+    for (size_t i = 0; i < n; ++i) {
+        const bool pos = (bits[i >> 3] & (uint8_t)(1u << (i & 7u))) != 0u;
+        dst[i] = pos ? mean_abs : -mean_abs;
+    }
+    return TC_OK;
+}
