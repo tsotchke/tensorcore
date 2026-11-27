@@ -382,6 +382,17 @@ double   tc_diloco_last_outer_bytes_sent(const tc_diloco_ctx* d);
  * allreduce, and apply the averaged outer tangent step via exact
  * exponential retraction theta_new = exp_{anchor}^c(outer_lr * mean_Delta).
  * ------------------------------------------------------------------------ */
+/* Register a Lorentz hyperboloid parameter [n_rows, dim] on L^dim_c.
+ * Outer steps compute exact tangent-space pseudo-gradients
+ * Delta = log_{anchor}^c(local) before compression/allreduce and retract
+ * anchor <- exp_{anchor}^c(outer_lr * mean_Delta) strictly on L^dim_c. */
+tc_status_t tc_diloco_add_lorentz_parameter(tc_diloco_ctx* d,
+                                            const char* name,
+                                            tc_buffer* theta_local,
+                                            int n_rows,
+                                            int dim,
+                                            float curvature);
+
 tc_status_t tc_diloco_lorentz_log_delta_f32(const float* anchor_s,
                                             const float* local_s,
                                             float* tangent_delta_s,

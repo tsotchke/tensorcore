@@ -188,6 +188,56 @@ static void test_riemannian_diloco_and_codecs(void) {
     (void)dot_fp8;
 }
 
+static void test_diloco_context_lorentz_and_fp8(tc_context* ctx) {
+    enum { N = 4, D = 8 };
+    const size_t bytes = (size_t)N * D * sizeof(float);
+    tc_diloco_compress_t modes[3] = {
+        TC_DILOCO_COMPRESS_NONE,
+        TC_DILOCO_COMPRESS_FP8,
+        TC_DILOCO_COMPRESS_SIGNSGD
+    };
+    for (int m = 0; m < 3; ++m) {
+        tc_diloco_config cfg;
+        memset(&cfg, 0, sizeof(cfg));
+        cfg.inner_steps = 2;
+        cfg.outer_lr = 0.5f;
+        cfg.outer_momentum = 0.0f;
+        cfg.outer_optimizer = TC_DILOCO_OUTER_SGD;
+        cfg.compress = modes[m];
+        cfg.async_overlap = false;
+        cfg.tolerate_dropouts = false;
+
+        tc_diloco_ctx* d = NULL;
+        check(tc_diloco_init(NULL, &cfg, &d) == TC_OK && d != NULL, "diloco_init mode");
+
+        tc_buffer* buf = NULL;
+        check(tc_buffer_alloc(ctx, bytes, &buf) == TC_OK, "alloc diloco lorentz buf");
+        float* W = NULL;
+        tc_buffer_map(buf, (void**)&W);
+        for (int i = 0; i < N * D; ++i) W[i] = 0.3f * sinf((float)(i + 1));
+
+        check(tc_diloco_add_lorentz_parameter(d, "embed.hyper", buf, N, D, 0.9f) == TC_OK,
+              "add_lorentz_parameter");
+
+        /* Simulate 2 inner steps moving local weights away from anchor */
+        for (int i = 0; i < N * D; ++i) W[i] += 0.15f * cosf((float)(i * 3 + 1));
+        bool pending = false;
+        tc_diloco_step(d, &pending);
+        check(!pending, "step 1 not yet pending");
+        tc_diloco_step(d, &pending);
+        check(pending, "step 2 outer pending");
+        check(tc_diloco_apply_outer(d) == TC_OK, "diloco apply_outer lorentz+codec");
+
+        int finite_ok = 1;
+        for (int i = 0; i < N * D; ++i) if (!isfinite(W[i])) finite_ok = 0;
+        check(finite_ok && tc_diloco_outer_steps_completed(d) == 1,
+              "diloco lorentz outer step finite & completed");
+
+        tc_diloco_finalize(d);
+        tc_buffer_free(ctx, buf);
+    }
+}
+
 int main(void) {
     tc_context* ctx = NULL;
     if (tc_init(&ctx) != TC_OK || !ctx) {
@@ -197,6 +247,7 @@ int main(void) {
     test_lorentz_adam(ctx);
     test_stiefel_adam(ctx);
     test_riemannian_diloco_and_codecs();
+    test_diloco_context_lorentz_and_fp8(ctx);
     tc_shutdown(ctx);
 
     printf("TensorCore Lorentz/Stiefel/Riemannian-DiLoCo Test: %d PASS, %d FAIL\n", g_pass, g_fail);

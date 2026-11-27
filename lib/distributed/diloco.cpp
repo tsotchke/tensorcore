@@ -101,7 +101,13 @@ struct Parameter {
 
     std::vector<float> theta_anchor;     /* θ_global_anchor in fp32        */
     std::vector<float> outer_momentum;   /* outer-optimizer state          */
-    std::vector<float> error_feedback;   /* residual for top-k (lazy alloc) */
+    std::vector<float> error_feedback;   /* residual for top-k/fp8/signsgd */
+
+    /* Optional Lorentz hyperboloid L^D_c manifold binding */
+    bool         is_lorentz = false;
+    int          lorentz_rows = 0;
+    int          lorentz_dim = 0;
+    float        lorentz_c = 1.0f;
 };
 
 inline uint16_t f32_to_f16_bits(float x) {
@@ -1002,8 +1008,42 @@ namespace {
 void compute_delta(const Parameter& p, const std::vector<float>& theta_now,
                    std::vector<float>& delta_out) {
     delta_out.resize(p.num_elements);
+    if (p.is_lorentz) {
+        tc_diloco_lorentz_log_delta_f32(
+            p.theta_anchor.data(), theta_now.data(), delta_out.data(),
+            p.lorentz_rows, p.lorentz_dim, p.lorentz_c);
+        return;
+    }
     for (size_t i = 0; i < p.num_elements; ++i) {
         delta_out[i] = theta_now[i] - p.theta_anchor[i];
+    }
+}
+
+void compute_delta_fp8_or_signsgd(Parameter& p, const std::vector<float>& theta_now,
+                                  std::vector<float>& delta_out, bool is_signsgd) {
+    std::vector<float> raw;
+    compute_delta(p, theta_now, raw);
+    if (p.error_feedback.size() != p.num_elements) {
+        p.error_feedback.assign(p.num_elements, 0.0f);
+    }
+    for (size_t i = 0; i < p.num_elements; ++i) {
+        raw[i] += p.error_feedback[i];
+    }
+    delta_out.resize(p.num_elements);
+    size_t written = 0;
+    if (is_signsgd) {
+        const size_t cap = tc_diloco_signsgd_packed_size(p.num_elements);
+        std::vector<uint8_t> packed(cap);
+        tc_diloco_signsgd_pack(raw.data(), p.num_elements, packed.data(), cap, &written);
+        tc_diloco_signsgd_unpack(packed.data(), written, delta_out.data(), p.num_elements);
+    } else {
+        const size_t cap = tc_diloco_fp8_packed_size(p.num_elements);
+        std::vector<uint8_t> packed(cap);
+        tc_diloco_fp8_pack(raw.data(), p.num_elements, packed.data(), cap, &written);
+        tc_diloco_fp8_unpack(packed.data(), written, delta_out.data(), p.num_elements);
+    }
+    for (size_t i = 0; i < p.num_elements; ++i) {
+        p.error_feedback[i] = raw[i] - delta_out[i];
     }
 }
 
@@ -1065,6 +1105,38 @@ void apply_outer_optimizer(Parameter& p, const std::vector<float>& delta_avg,
     }
     const float lr = cfg.outer_lr;
     const float mu = cfg.outer_momentum;
+
+    if (p.is_lorentz) {
+        std::vector<float> step_tangent(p.num_elements, 0.0f);
+        if (cfg.outer_optimizer == TC_DILOCO_OUTER_SGD) {
+            step_tangent = delta_avg;
+        } else if (cfg.outer_optimizer == TC_DILOCO_OUTER_NESTEROV) {
+            for (size_t i = 0; i < p.num_elements; ++i) {
+                const float v = mu * p.outer_momentum[i] + delta_avg[i];
+                p.outer_momentum[i] = v;
+                step_tangent[i] = delta_avg[i] + mu * v;
+            }
+        } else if (cfg.outer_optimizer == TC_DILOCO_OUTER_ADAM) {
+            std::vector<float>& m = p.outer_momentum;
+            if (m.size() < 2 * p.num_elements) m.resize(2 * p.num_elements, 0.0f);
+            float* m1 = m.data();
+            float* m2 = m.data() + p.num_elements;
+            const float b1 = cfg.outer_momentum > 0.0f ? cfg.outer_momentum : 0.9f;
+            const float b2 = cfg.outer_beta2 > 0.0f ? cfg.outer_beta2 : 0.999f;
+            const float eps = cfg.outer_eps > 0.0f ? cfg.outer_eps : 1e-8f;
+            for (size_t i = 0; i < p.num_elements; ++i) {
+                m1[i] = b1 * m1[i] + (1.0f - b1) * delta_avg[i];
+                m2[i] = b2 * m2[i] + (1.0f - b2) * delta_avg[i] * delta_avg[i];
+                step_tangent[i] = m1[i] / (std::sqrt(m2[i]) + eps);
+            }
+        }
+        std::vector<float> next_anchor(p.num_elements);
+        tc_diloco_lorentz_exp_apply_f32(
+            p.theta_anchor.data(), step_tangent.data(), next_anchor.data(),
+            p.lorentz_rows, p.lorentz_dim, p.lorentz_c, lr);
+        p.theta_anchor.swap(next_anchor);
+        return;
+    }
 
     if (cfg.outer_optimizer == TC_DILOCO_OUTER_SGD) {
         for (size_t i = 0; i < p.num_elements; ++i) {
@@ -1134,9 +1206,11 @@ extern "C" tc_status_t tc_diloco_init(tc_dist_ctx* dist_ctx,
     }
     if (compress != TC_DILOCO_COMPRESS_NONE &&
         compress != TC_DILOCO_COMPRESS_FP16 &&
+        compress != TC_DILOCO_COMPRESS_FP8 &&
         compress != TC_DILOCO_COMPRESS_TOPK_1PCT &&
-        compress != TC_DILOCO_COMPRESS_TOPK_01PCT) {
-        /* fp8 / lowrank / signsgd not yet implemented */
+        compress != TC_DILOCO_COMPRESS_TOPK_01PCT &&
+        compress != TC_DILOCO_COMPRESS_SIGNSGD) {
+        /* lowrank not yet implemented */
         return TC_ERR_UNSUPPORTED_DTYPE;
     }
     auto* d = new (std::nothrow) tc_diloco_ctx();
@@ -1192,6 +1266,29 @@ extern "C" tc_status_t tc_diloco_add_parameter(tc_diloco_ctx* d,
         return TC_ERR_ALLOC;
     } catch (...) {
         return TC_ERR_INTERNAL;
+    }
+    return TC_OK;
+}
+
+extern "C" tc_status_t tc_diloco_add_lorentz_parameter(tc_diloco_ctx* d,
+                                                       const char* name,
+                                                       tc_buffer* theta_local,
+                                                       int n_rows,
+                                                       int dim,
+                                                       float curvature) {
+    if (!d || !theta_local || n_rows <= 0 || dim <= 0 || curvature <= 0.0f) {
+        return TC_ERR_INVALID_ARG;
+    }
+    const size_t num_elements = (size_t)n_rows * (size_t)dim;
+    tc_status_t st = tc_diloco_add_parameter(d, name, theta_local, num_elements, TC_DTYPE_F32);
+    if (st != TC_OK) return st;
+    std::lock_guard<std::mutex> lk(d->outer_mutex);
+    if (!d->params.empty()) {
+        auto& p = d->params.back();
+        p.is_lorentz = true;
+        p.lorentz_rows = n_rows;
+        p.lorentz_dim = dim;
+        p.lorentz_c = curvature;
     }
     return TC_OK;
 }
@@ -1265,6 +1362,12 @@ tc_status_t compute_outer_round(
         case TC_DILOCO_COMPRESS_NONE:
         case TC_DILOCO_COMPRESS_FP16:
             compute_delta(p, theta_now, delta);
+            break;
+        case TC_DILOCO_COMPRESS_FP8:
+            compute_delta_fp8_or_signsgd(p, theta_now, delta, false);
+            break;
+        case TC_DILOCO_COMPRESS_SIGNSGD:
+            compute_delta_fp8_or_signsgd(p, theta_now, delta, true);
             break;
         case TC_DILOCO_COMPRESS_TOPK_1PCT:
             compute_delta_topk(p, theta_now, delta, 0.01f);
@@ -1739,7 +1842,9 @@ extern "C" tc_status_t tc_diloco_capability_query(
         TC_DILOCO_COMPRESS_BIT(TC_DILOCO_COMPRESS_TOPK_01PCT);
     const uint64_t compress_supported =
         TC_DILOCO_COMPRESS_BIT(TC_DILOCO_COMPRESS_NONE) |
-        TC_DILOCO_COMPRESS_BIT(TC_DILOCO_COMPRESS_FP16) | topk_modes;
+        TC_DILOCO_COMPRESS_BIT(TC_DILOCO_COMPRESS_FP16) |
+        TC_DILOCO_COMPRESS_BIT(TC_DILOCO_COMPRESS_FP8) |
+        TC_DILOCO_COMPRESS_BIT(TC_DILOCO_COMPRESS_SIGNSGD) | topk_modes;
 
     /* Every outer optimizer keeps all of its moments in Parameter::
      * outer_momentum (Adam packs m and v into one 2N vector) and the outer

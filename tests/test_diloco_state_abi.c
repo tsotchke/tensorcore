@@ -292,16 +292,16 @@ static void test_capability_query(tc_diloco_ctx* bound) {
                 tc_diloco_compress_is_serializable(
                     &caps, TC_DILOCO_COMPRESS_TOPK_01PCT));
 
-    /* Modes tc_diloco_init rejects must not appear as supported. */
-    expect_true("fp8 is not claimed",
-                (caps.compress_supported_mask &
-                 TC_DILOCO_COMPRESS_BIT(TC_DILOCO_COMPRESS_FP8)) == 0);
+    /* FP8 and SignSGD are now implemented with error-feedback; LOWRANK remains unimplemented. */
+    expect_true("fp8 is claimed and serializable",
+                tc_diloco_compress_is_serializable(
+                    &caps, TC_DILOCO_COMPRESS_FP8));
     expect_true("low-rank is not claimed",
                 (caps.compress_supported_mask &
                  TC_DILOCO_COMPRESS_BIT(TC_DILOCO_COMPRESS_LOWRANK)) == 0);
-    expect_true("signSGD is not claimed",
-                (caps.compress_supported_mask &
-                 TC_DILOCO_COMPRESS_BIT(TC_DILOCO_COMPRESS_SIGNSGD)) == 0);
+    expect_true("signSGD is claimed and serializable",
+                tc_diloco_compress_is_serializable(
+                    &caps, TC_DILOCO_COMPRESS_SIGNSGD));
     expect_true("serializable modes are a subset of supported modes",
                 (caps.compress_serializable_mask &
                  ~caps.compress_supported_mask) == 0);
