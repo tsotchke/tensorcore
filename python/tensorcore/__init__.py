@@ -265,6 +265,15 @@ TC_REDUCE_MIN = 3
 
 TC_QUANT_Q4_0 = 0
 TC_QUANT_Q8_0 = 1
+TC_KV_BF16 = 0
+TC_KV_Q8_0 = 1
+TC_KV_F16 = 2
+TC_ATTN_IO_BF16 = 0
+TC_ATTN_IO_F32 = 1
+TC_ATTN_SCORE_LANE_PER_KEY = 0
+TC_ATTN_SCORE_XOR_BUTTERFLY = 1
+TC_ATTN_DECODE_MAX_SPLIT_TOKENS = 256
+TC_ATTN_DECODE_MAX_GQA_GROUP = 16
 
 TC_GGUF_TYPE_F32 = 0
 TC_GGUF_TYPE_F16 = 1
@@ -448,6 +457,28 @@ class TCAttentionDesc(Structure):
         ("kv_heads", c_int32),
         ("window_size", c_int32),
         ("alibi_slopes", POINTER(c_float)),
+    ]
+
+
+class TCAttentionDecodeDesc(Structure):
+    _fields_ = [
+        ("num_rows", c_int32),
+        ("num_q_heads", c_int32),
+        ("num_kv_heads", c_int32),
+        ("head_dim", c_int32),
+        ("block_size", c_int32),
+        ("max_blocks_per_seq", c_int32),
+        ("split_tokens", c_int32),
+        ("max_ctx_len", c_int32),
+        ("kv_format", c_int),
+        ("softmax_scale", c_float),
+        ("kv_block_stride_bytes", c_uint64),
+        ("kv_token_stride_bytes", c_uint64),
+        ("kv_head_stride_bytes", c_uint64),
+        ("q_format", c_int),
+        ("o_format", c_int),
+        ("score_order", c_int),
+        ("reserved0", c_int32),
     ]
 
 
@@ -692,6 +723,40 @@ if _lib is not None:
         c_void_p, POINTER(TCAttentionDesc), c_void_p, c_void_p, c_void_p, c_void_p, c_void_p, c_void_p
     ]
     _lib.tc_attention_forward_async.restype = c_int
+    _lib.tc_attention_decode_splitk.argtypes = [
+        c_void_p, POINTER(TCAttentionDecodeDesc), c_void_p, c_void_p, c_void_p,
+        c_void_p, c_void_p, c_void_p, c_void_p, c_void_p
+    ]
+    _lib.tc_attention_decode_splitk.restype = c_int
+    _lib.tc_attention_decode_splitk_workspace_bytes.argtypes = [POINTER(TCAttentionDecodeDesc)]
+    _lib.tc_attention_decode_splitk_workspace_bytes.restype = c_size_t
+    _lib.tc_attention_decode_kv_row_bytes.argtypes = [POINTER(TCAttentionDecodeDesc)]
+    _lib.tc_attention_decode_kv_row_bytes.restype = c_size_t
+    _lib.tc_attention_decode_splitk_ref.argtypes = [
+        POINTER(TCAttentionDecodeDesc), c_void_p, c_void_p, c_void_p,
+        c_void_p, c_void_p, c_void_p, c_void_p
+    ]
+    _lib.tc_attention_decode_splitk_ref.restype = c_int
+    _lib.tc_attention_decode_splitk_ref_ex.argtypes = [
+        POINTER(TCAttentionDecodeDesc), c_void_p, c_void_p, c_void_p,
+        c_void_p, c_void_p, c_void_p, c_void_p, c_void_p
+    ]
+    _lib.tc_attention_decode_splitk_ref_ex.restype = c_int
+    _lib.tc_attention_decode_splitk_encode.argtypes = [
+        c_void_p, c_void_p, c_void_p, POINTER(TCAttentionDecodeDesc), c_void_p, c_void_p,
+        c_void_p, c_void_p, c_void_p, c_void_p, c_void_p, c_void_p, c_void_p
+    ]
+    _lib.tc_attention_decode_splitk_encode.restype = c_int
+    _lib.tc_buffer_wrap_mtl.argtypes = [c_void_p, c_void_p, POINTER(c_void_p)]
+    _lib.tc_buffer_wrap_mtl.restype = c_int
+    _lib.tc_georefine_primitive_probe.argtypes = [
+        c_void_p, POINTER(c_float), POINTER(c_float), POINTER(c_float), POINTER(c_float), c_int
+    ]
+    _lib.tc_georefine_primitive_probe.restype = c_int
+    _lib.tc_georefine_primitive_ref.argtypes = [
+        POINTER(c_float), POINTER(c_float), POINTER(c_float), POINTER(c_float), c_int
+    ]
+    _lib.tc_georefine_primitive_ref.restype = None
     _lib.tc_attention_backward.argtypes = [
         c_void_p, POINTER(TCAttentionDesc), c_void_p, c_void_p, c_void_p, c_void_p,
         c_void_p, c_void_p, c_void_p, c_void_p, c_void_p
@@ -949,6 +1014,10 @@ if _lib is not None:
     _lib.tc_riemannian_adam_step_sphere.restype = c_int
     _lib.tc_riemannian_adam_step_euclidean.argtypes = [c_void_p, c_void_p, c_void_p, c_void_p, c_void_p, c_int, c_int, c_float, c_float, c_float, c_float, c_float, c_float, c_float]
     _lib.tc_riemannian_adam_step_euclidean.restype = c_int
+    _lib.tc_riemannian_adam_step_lorentz.argtypes = [c_void_p, c_void_p, c_void_p, c_void_p, c_void_p, c_int, c_int, c_float, c_float, c_float, c_float, c_float, c_float, c_float, c_float, c_float]
+    _lib.tc_riemannian_adam_step_lorentz.restype = c_int
+    _lib.tc_riemannian_adam_step_stiefel.argtypes = [c_void_p, c_void_p, c_void_p, c_void_p, c_void_p, c_int, c_int, c_float, c_float, c_float, c_float, c_float, c_float, c_float]
+    _lib.tc_riemannian_adam_step_stiefel.restype = c_int
     _lib.tc_riemannian_adam_step_poincare_reference.argtypes = list(
         _lib.tc_riemannian_adam_step_poincare.argtypes)
     _lib.tc_riemannian_adam_step_poincare_reference.restype = c_int
@@ -958,6 +1027,12 @@ if _lib is not None:
     _lib.tc_riemannian_adam_step_euclidean_reference.argtypes = list(
         _lib.tc_riemannian_adam_step_euclidean.argtypes)
     _lib.tc_riemannian_adam_step_euclidean_reference.restype = c_int
+    _lib.tc_riemannian_adam_step_lorentz_reference.argtypes = list(
+        _lib.tc_riemannian_adam_step_lorentz.argtypes)
+    _lib.tc_riemannian_adam_step_lorentz_reference.restype = c_int
+    _lib.tc_riemannian_adam_step_stiefel_reference.argtypes = list(
+        _lib.tc_riemannian_adam_step_stiefel.argtypes)
+    _lib.tc_riemannian_adam_step_stiefel_reference.restype = c_int
     _lib.tc_riemannian_offmanifold_count.argtypes = []
     _lib.tc_riemannian_offmanifold_count.restype = c_uint64
     _lib.tc_riemannian_offmanifold_counts.argtypes = [POINTER(c_uint64), POINTER(c_uint64)]
@@ -1153,6 +1228,38 @@ if _lib is not None:
     _lib.tc_diloco_last_outer_step_seconds.restype = c_double
     _lib.tc_diloco_last_outer_bytes_sent.argtypes = [c_void_p]
     _lib.tc_diloco_last_outer_bytes_sent.restype = c_double
+    _lib.tc_diloco_add_lorentz_parameter.argtypes = [
+        c_void_p, c_char_p, c_void_p, c_int, c_int, c_float,
+    ]
+    _lib.tc_diloco_add_lorentz_parameter.restype = c_int
+    _lib.tc_diloco_lorentz_log_delta_f32.argtypes = [
+        POINTER(c_float), POINTER(c_float), POINTER(c_float), c_int, c_int, c_float,
+    ]
+    _lib.tc_diloco_lorentz_log_delta_f32.restype = c_int
+    _lib.tc_diloco_lorentz_exp_apply_f32.argtypes = [
+        POINTER(c_float), POINTER(c_float), POINTER(c_float), c_int, c_int, c_float, c_float,
+    ]
+    _lib.tc_diloco_lorentz_exp_apply_f32.restype = c_int
+    _lib.tc_diloco_fp8_packed_size.argtypes = [c_size_t]
+    _lib.tc_diloco_fp8_packed_size.restype = c_size_t
+    _lib.tc_diloco_fp8_pack.argtypes = [
+        POINTER(c_float), c_size_t, c_void_p, c_size_t, POINTER(c_size_t),
+    ]
+    _lib.tc_diloco_fp8_pack.restype = c_int
+    _lib.tc_diloco_fp8_unpack.argtypes = [
+        c_void_p, c_size_t, POINTER(c_float), c_size_t,
+    ]
+    _lib.tc_diloco_fp8_unpack.restype = c_int
+    _lib.tc_diloco_signsgd_packed_size.argtypes = [c_size_t]
+    _lib.tc_diloco_signsgd_packed_size.restype = c_size_t
+    _lib.tc_diloco_signsgd_pack.argtypes = [
+        POINTER(c_float), c_size_t, c_void_p, c_size_t, POINTER(c_size_t),
+    ]
+    _lib.tc_diloco_signsgd_pack.restype = c_int
+    _lib.tc_diloco_signsgd_unpack.argtypes = [
+        c_void_p, c_size_t, POINTER(c_float), c_size_t,
+    ]
+    _lib.tc_diloco_signsgd_unpack.restype = c_int
     _lib.tc_status_string.argtypes = [c_int]; _lib.tc_status_string.restype = c_char_p
     _lib.tc_version.argtypes = []; _lib.tc_version.restype = c_char_p
 
@@ -2263,6 +2370,40 @@ def attention_forward_async(ctx, Q, K, V, O, batch, heads, seq_q, seq_kv,
     _ = slopes
 
 
+def attention_decode_desc(num_rows, num_q_heads, num_kv_heads, head_dim,
+                          block_size, max_blocks_per_seq, max_ctx_len,
+                          kv_format=TC_KV_BF16, split_tokens=256,
+                          softmax_scale=None, kv_block_stride_bytes=0,
+                          kv_token_stride_bytes=0, kv_head_stride_bytes=0,
+                          q_format=TC_ATTN_IO_BF16, o_format=TC_ATTN_IO_BF16,
+                          score_order=TC_ATTN_SCORE_LANE_PER_KEY):
+    """Build a tc_attention_decode_desc (see include/tensorcore/attention_decode.h)."""
+    if softmax_scale is None:
+        softmax_scale = 1.0 / float(head_dim) ** 0.5
+    return TCAttentionDecodeDesc(
+        int(num_rows), int(num_q_heads), int(num_kv_heads), int(head_dim),
+        int(block_size), int(max_blocks_per_seq), int(split_tokens),
+        int(max_ctx_len), int(kv_format), float(softmax_scale),
+        int(kv_block_stride_bytes), int(kv_token_stride_bytes),
+        int(kv_head_stride_bytes), int(q_format), int(o_format),
+        int(score_order), 0)
+
+
+def attention_decode_splitk(ctx, desc, Q, K_cache, V_cache, block_table,
+                            ctx_lens, O, row_seq=None, workspace=None):
+    """Paged split-K decode attention, bitwise M-invariant (formats per desc)."""
+    _check(_lib.tc_attention_decode_splitk(
+        _as_handle(ctx), byref(desc), _as_handle(Q), _as_handle(K_cache),
+        _as_handle(V_cache), _as_handle(block_table), _as_handle(row_seq),
+        _as_handle(ctx_lens), _as_handle(O), _as_handle(workspace)
+    ))
+
+
+def attention_decode_splitk_workspace_bytes(desc):
+    """Workspace bytes tc_attention_decode_splitk needs for `desc` (0 if invalid)."""
+    return int(_lib.tc_attention_decode_splitk_workspace_bytes(byref(desc)))
+
+
 def attention_backward(ctx, Q, K, V, O, dO, LSE, dQ, dK, dV, batch, heads,
                        seq_q, seq_kv, head_dim, dtype="f16", accum="f32",
                        softmax_scale=None, causal=True, kv_heads=0):
@@ -2547,6 +2688,32 @@ def riemannian_adam_step_euclidean(ctx, params, grads, m, v, N, D,
                                     bias_correction1, bias_correction2):
     """RiemannianAdam Euclidean step (≡ plain AdamW)."""
     _check(_lib.tc_riemannian_adam_step_euclidean(
+        _as_handle(ctx), _as_handle(params), _as_handle(grads),
+        _as_handle(m), _as_handle(v), int(N), int(D),
+        c_float(float(lr)), c_float(float(beta1)), c_float(float(beta2)),
+        c_float(float(eps)), c_float(float(weight_decay)),
+        c_float(float(bias_correction1)), c_float(float(bias_correction2))))
+
+
+def riemannian_adam_step_lorentz(ctx, params, grads, m, v, N, D, c,
+                                  lr, beta1, beta2, eps, weight_decay,
+                                  max_step_norm, bias_correction1,
+                                  bias_correction2):
+    """One RiemannianAdam step on the Lorentz hyperboloid L^D_c."""
+    _check(_lib.tc_riemannian_adam_step_lorentz(
+        _as_handle(ctx), _as_handle(params), _as_handle(grads),
+        _as_handle(m), _as_handle(v), int(N), int(D),
+        c_float(float(c)), c_float(float(lr)), c_float(float(beta1)),
+        c_float(float(beta2)), c_float(float(eps)), c_float(float(weight_decay)),
+        c_float(float(max_step_norm)),
+        c_float(float(bias_correction1)), c_float(float(bias_correction2))))
+
+
+def riemannian_adam_step_stiefel(ctx, params, grads, m, v, N, D,
+                                  lr, beta1, beta2, eps, weight_decay,
+                                  bias_correction1, bias_correction2):
+    """One Stiefel / Muon RiemannianAdam step on row-orthonormal St(N, D)."""
+    _check(_lib.tc_riemannian_adam_step_stiefel(
         _as_handle(ctx), _as_handle(params), _as_handle(grads),
         _as_handle(m), _as_handle(v), int(N), int(D),
         c_float(float(lr)), c_float(float(beta1)), c_float(float(beta2)),

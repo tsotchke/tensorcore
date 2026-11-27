@@ -15,7 +15,14 @@
 #       OUTPUT    ${CMAKE_CURRENT_BINARY_DIR}/default.metallib
 #       FLAGS     -ffast-math -mmacosx-version-min=12.0
 #       STD       metal3.0
+#       STRICT_SOURCES ${TC_METAL_STRICT_SOURCES}   # optional
 #   )
+#
+# STRICT_SOURCES are compiled with -fno-fast-math -ffp-contract=off appended
+# to FLAGS and linked into the same metallib. They hold the bitwise
+# (GeoRefine) kernels, whose FMA chains must not be reassociated or
+# contracted; the default fast-math mode would break their CPU-reference
+# equality (METAL_PORT_REFERENCE_20260925 s9).
 
 find_program(TC_XCRUN_EXECUTABLE xcrun)
 
@@ -23,7 +30,7 @@ function(tc_compile_metallib)
     cmake_parse_arguments(TC_MLIB
         ""
         "TARGET;OUTPUT;STD"
-        "SOURCES;FLAGS"
+        "SOURCES;FLAGS;STRICT_SOURCES"
         ${ARGN}
     )
 
@@ -94,7 +101,12 @@ function(tc_compile_metallib)
     file(MAKE_DIRECTORY "${_air_dir}")
 
     set(_air_files "")
-    foreach(_metal_src IN LISTS TC_MLIB_SOURCES)
+    set(_tc_strict_abs "")
+    foreach(_strict_src IN LISTS TC_MLIB_STRICT_SOURCES)
+        get_filename_component(_strict_abs "${_strict_src}" ABSOLUTE)
+        list(APPEND _tc_strict_abs "${_strict_abs}")
+    endforeach()
+    foreach(_metal_src IN LISTS TC_MLIB_SOURCES TC_MLIB_STRICT_SOURCES)
         get_filename_component(_metal_abs "${_metal_src}" ABSOLUTE)
         get_filename_component(_metal_dir "${_metal_abs}" DIRECTORY)
         file(RELATIVE_PATH _rel_metal_src "${CMAKE_CURRENT_SOURCE_DIR}" "${_metal_abs}")
@@ -106,7 +118,11 @@ function(tc_compile_metallib)
             set(_rel_metal_dir ".")
         endif()
         string(MAKE_C_IDENTIFIER "${_rel_metal_src}" _air_stem)
-        set(_variant_key "${TC_MLIB_TARGET}|${TC_MLIB_STD}|${TC_MLIB_FLAGS}|${_metal_abs}")
+        set(_src_flags ${TC_MLIB_FLAGS})
+        if("${_metal_abs}" IN_LIST _tc_strict_abs)
+            list(APPEND _src_flags -fno-fast-math -ffp-contract=off)
+        endif()
+        set(_variant_key "${TC_MLIB_TARGET}|${TC_MLIB_STD}|${_src_flags}|${_metal_abs}")
         string(SHA1 _air_hash "${_variant_key}")
         string(SUBSTRING "${_air_hash}" 0 12 _air_hash_short)
         set(_air "${_air_dir}/${_air_stem}-${_air_hash_short}.air")
@@ -127,7 +143,7 @@ function(tc_compile_metallib)
                         -ffile-compilation-dir=.
                         -fdiagnostics-absolute-paths
                         -fdiagnostics-show-note-include-stack
-                        ${TC_MLIB_FLAGS}
+                        ${_src_flags}
                         -c "${_rel_metal_src}"
                         -o "${_air}"
             DEPENDS "${_metal_abs}"

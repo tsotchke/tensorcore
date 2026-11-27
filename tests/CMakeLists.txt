@@ -107,6 +107,19 @@ foreach(t IN LISTS TC_BACKEND_INDEPENDENT_TESTS)
 endforeach()
 
 if(NOT TC_ENABLE_METAL)
+    # Bitwise split-K decode attention. On the portable backend the op is the
+    # CPU reference itself, so this exercises the ABI, validation, paging and
+    # the reference; the Metal build runs the same gates against the GPU.
+    add_executable(test_attention_decode_splitk test_attention_decode_splitk.c
+        attention_decode_encode_helper_cpu.c)
+    target_link_libraries(test_attention_decode_splitk PRIVATE tensorcore Threads::Threads)
+    if(UNIX AND NOT APPLE)
+        target_link_libraries(test_attention_decode_splitk PRIVATE m)
+    endif()
+    target_include_directories(test_attention_decode_splitk PRIVATE ${CMAKE_SOURCE_DIR}/include)
+    add_test(NAME test_attention_decode_splitk COMMAND test_attention_decode_splitk)
+    set_tests_properties(test_attention_decode_splitk PROPERTIES TIMEOUT 300)
+
     add_executable(test_portable_cpu test_portable_cpu.c)
     target_link_libraries(test_portable_cpu PRIVATE tensorcore)
     target_include_directories(test_portable_cpu PRIVATE ${CMAKE_SOURCE_DIR}/include)
@@ -338,6 +351,7 @@ set(TC_TESTS
     test_gemm_i8
     test_attention_correctness
     test_attention_backward
+    test_attention_decode_splitk
     test_training_kernels
     test_transformer_block
     test_e2e_training
@@ -361,6 +375,12 @@ foreach(t IN LISTS TC_TESTS)
         ENVIRONMENT "TC_METALLIB=${TC_METALLIB_PATH}"
     )
 endforeach()
+
+# The split-K gates also drive the encoder-level entry point from a
+# caller-owned command queue (ObjC helper), the way an engine does.
+target_sources(test_attention_decode_splitk PRIVATE attention_decode_encode_helper.m)
+set_source_files_properties(attention_decode_encode_helper.m PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+target_link_libraries(test_attention_decode_splitk PRIVATE "-framework Metal" "-framework Foundation")
 
 # DiLoCo single-rank runtime smoke - same source as the CPU build's test,
 # runs on Apple too because the runtime is platform-independent.

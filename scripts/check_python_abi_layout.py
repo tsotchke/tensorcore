@@ -99,6 +99,25 @@ int main(void) {
     FIELD(tc_attention_desc, window_size);
     FIELD(tc_attention_desc, alibi_slopes);
 
+    SIZE(tc_attention_decode_desc);
+    FIELD(tc_attention_decode_desc, num_rows);
+    FIELD(tc_attention_decode_desc, num_q_heads);
+    FIELD(tc_attention_decode_desc, num_kv_heads);
+    FIELD(tc_attention_decode_desc, head_dim);
+    FIELD(tc_attention_decode_desc, block_size);
+    FIELD(tc_attention_decode_desc, max_blocks_per_seq);
+    FIELD(tc_attention_decode_desc, split_tokens);
+    FIELD(tc_attention_decode_desc, max_ctx_len);
+    FIELD(tc_attention_decode_desc, kv_format);
+    FIELD(tc_attention_decode_desc, softmax_scale);
+    FIELD(tc_attention_decode_desc, kv_block_stride_bytes);
+    FIELD(tc_attention_decode_desc, kv_token_stride_bytes);
+    FIELD(tc_attention_decode_desc, kv_head_stride_bytes);
+    FIELD(tc_attention_decode_desc, q_format);
+    FIELD(tc_attention_decode_desc, o_format);
+    FIELD(tc_attention_decode_desc, score_order);
+    FIELD(tc_attention_decode_desc, reserved0);
+
     SIZE(tc_hip_device_info);
     FIELD(tc_hip_device_info, vendor);
     FIELD(tc_hip_device_info, device_name);
@@ -268,6 +287,13 @@ def python_layout() -> dict[str, int]:
             "batch", "heads", "seq_q", "seq_kv", "head_dim", "io_dtype",
             "accum_dtype", "softmax_scale", "causal", "return_lse",
             "kv_heads", "window_size", "alibi_slopes",
+        ]),
+        "tc_attention_decode_desc": (tc.TCAttentionDecodeDesc, [
+            "num_rows", "num_q_heads", "num_kv_heads", "head_dim",
+            "block_size", "max_blocks_per_seq", "split_tokens", "max_ctx_len",
+            "kv_format", "softmax_scale", "kv_block_stride_bytes",
+            "kv_token_stride_bytes", "kv_head_stride_bytes", "q_format",
+            "o_format", "score_order", "reserved0",
         ]),
         "tc_hip_device_info": (tc.TCHipDeviceInfo, [
             "vendor", "device_name", "driver_version", "opencl_version",

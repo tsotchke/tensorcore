@@ -208,6 +208,59 @@ median TFLOPS plus tokens/sec equivalent.
 - Match MFA's (Apple's open metal-flash-attention) numbers at the
   config points where it's tuned.
 
+## Paged split-K decode attention (bitwise) — `attention_decode.h`
+
+`tc_attention_decode_splitk` is the decode-side op of the GeoRefine / MoThRA
+bitwise kernel family: M = 1..8 query rows (a speculative-verify pass) against
+a paged KV cache, binary32 accumulation, one rounding out. Q is bf16 or f32,
+O is bf16 or f32, and KV is bf16, IEEE f16, or GGML `block_q8_0` along
+head_dim (dequantized in registers as `bf16_rne(f32(d) * q)`). An optional f32
+gate multiplies the output by a fixed-sequence sigmoid (the Qwen3.5/3.6
+attention output gate). Head dims 128 and 256, GQA groups up to 16.
+
+The contract is bitwise, not a tolerance:
+
+- keys are cut into fixed splits of `split_tokens` (default 256), a deployment
+  constant that never depends on M or occupancy;
+- each score is ONE FMA chain per key over the head dimension in element
+  order 0..D-1, from +0, then `* scale` (score order
+  `TC_ATTN_SCORE_LANE_PER_KEY`, the certified order since 2026-09-25: one
+  thread per key, no cross-lane reduction). The first order (a 32-lane walk
+  plus an xor butterfly 16,8,4,2,1) stays selectable as
+  `TC_ATTN_SCORE_XOR_BUTTERFLY` for comparison only; the two give different
+  bits (negative control NC3). Softmax pieces use a fixed-order exp built from
+  FMAs (`kernels/metal/tc_georefine_common.h`);
+- splits are combined in split order; the output is rounded to bf16 once.
+
+The Metal kernel (`kernels/metal/attention_decode_splitk.metal`, compiled with
+`-fno-fast-math -ffp-contract=off` via `STRICT_SOURCES`) and the CPU reference
+`tc_attention_decode_splitk_ref` (`lib/ops/attention_decode_ref.c`) share the
+arithmetic header. On the CPU it models the GPU's binary32 environment: DAZ/FTZ
+in add, sub, mul, fma and divide, canonical NaN, and Apple's fmax. The
+two are bitwise equal. `tests/test_attention_decode_splitk.c` gates: primitive
+conformance (G0), backend == reference (G1), M-invariance (G2), paging and
+stride invariance (G3), an FP64 tolerance report (G4), q8_0 == reference and
+== bf16-on-dequantized-cache (G5), batched sequences (G6), f16 == reference
+and == bf16 on bf16-representable values (G7), encoder entry point ==
+synchronous call (GE), gated/f32-I/O calls == reference (GG), and three
+negative controls (flipped K bit, other split size, other score order). Set
+`TC_AD_GATE_LEVEL=full` for contexts up to 65536 and `TC_AD_EXTRA_CTX=N` for
+a longer case. `bench/bench_attention_decode_splitk.c` reports time against
+context length.
+
+`TC_AD_RPT` and `TC_AD_HPT` regroup rows and heads per threadgroup, and
+`TC_AD_PROFILE=1` prints GPU times. None of these changes a result bit.
+
+`tc_attention_decode_splitk_encode` encodes the same two dispatches into a
+caller-owned `MTLCommandBuffer` (or an open serial compute encoder) and
+returns without commit or wait; `tc_buffer_wrap_mtl` wraps the caller's
+`MTLBuffer`s. It reads nothing from the tables on the host (the page check
+belongs at cache-append time; `TC_AD_ENCODE_CHECK=1` restores it for
+debugging), and needs a caller-owned workspace. A contiguous per-head cache
+`[kv_head][max_seq][head_dim]` maps to the descriptor as `block_size =
+max_seq`, `max_blocks_per_seq = 1`, `block_table = {0}`, token stride = one
+row, head stride = `max_seq` rows (gate G3 runs that layout).
+
 ## Adding a new attention variant
 
 If you want to add a new score modifier (per-query bias matrix, relative
