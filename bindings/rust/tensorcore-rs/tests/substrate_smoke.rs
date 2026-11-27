@@ -168,8 +168,9 @@ fn diloco_capability_contract_defaults_to_state_v2() {
     );
     assert_eq!(
         capabilities.state_abi_version_max,
-        tensorcore::ffi::TC_DILOCO_STATE_ABI_VERSION_2
+        tensorcore::ffi::TC_DILOCO_STATE_ABI_VERSION_3
     );
+    assert_eq!(capabilities.tolerate_dropouts_supported, 1);
     assert_ne!(
         capabilities.state_feature_mask
             & tensorcore::ffi::TC_DILOCO_STATE_FEATURE_PAYLOAD_SHA256,

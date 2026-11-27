@@ -62,11 +62,11 @@ typedef struct tc_diloco_ctx tc_diloco_ctx;
 typedef enum {
     TC_DILOCO_COMPRESS_NONE      = 0,   /* full-precision Δθ; 1:1 with model */
     TC_DILOCO_COMPRESS_FP16      = 1,   /* accepted; currently dense fp32 on wire */
-    TC_DILOCO_COMPRESS_FP8       = 2,   /* reserved; init currently rejects */
+    TC_DILOCO_COMPRESS_FP8       = 2,   /* scaled FP8 E4M3 quantization + error feedback */
     TC_DILOCO_COMPRESS_TOPK_1PCT = 3,   /* sparse on Gloo; dense masked fallback elsewhere */
     TC_DILOCO_COMPRESS_TOPK_01PCT = 4,  /* sparse on Gloo; dense masked fallback elsewhere */
     TC_DILOCO_COMPRESS_LOWRANK   = 5,   /* reserved; init currently rejects */
-    TC_DILOCO_COMPRESS_SIGNSGD   = 6,   /* reserved; init currently rejects */
+    TC_DILOCO_COMPRESS_SIGNSGD   = 6,   /* 1-bit SignSGD + mean-|x| scale + error feedback */
 } tc_diloco_compress_t;
 
 typedef enum {

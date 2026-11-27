@@ -1737,6 +1737,12 @@ tc_status_t compute_outer_round_elastic(
             case TC_DILOCO_COMPRESS_FP16:
                 compute_delta(p, theta_now, delta);
                 break;
+            case TC_DILOCO_COMPRESS_FP8:
+                compute_delta_fp8_or_signsgd(p, theta_now, delta, false);
+                break;
+            case TC_DILOCO_COMPRESS_SIGNSGD:
+                compute_delta_fp8_or_signsgd(p, theta_now, delta, true);
+                break;
             case TC_DILOCO_COMPRESS_TOPK_1PCT:
             case TC_DILOCO_COMPRESS_TOPK_01PCT:
                 compute_delta_topk(p, theta_now, delta, keep);

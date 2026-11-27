@@ -216,6 +216,7 @@ extern "C" tc_status_t tc_buffer_alloc(tc_context* ctx, size_t bytes, tc_buffer*
     buf->bytes = bytes;
     buf->owner = ctx;
     buf->owns_ptr = true;
+    tc_memory_tier_on_buffer_alloc(buf, bytes);
     *out = buf;
     return TC_OK;
 }
@@ -247,6 +248,7 @@ extern "C" tc_status_t tc_buffer_free(tc_context* ctx, tc_buffer* buf) {
      * handle). Don't go through tc_buffer_validate because that requires
      * ptr != NULL. */
     if (!ctx || !buf || buf->owner != ctx) return TC_ERR_INVALID_ARG;
+    tc_memory_tier_on_buffer_free(buf);
     if (buf->owns_ptr && buf->ptr) {
 #if defined(TC_ENABLE_CUDA)
         if (buf->storage == TC_STORAGE_CUDA_MANAGED) {

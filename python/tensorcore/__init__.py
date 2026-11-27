@@ -114,6 +114,8 @@ TC_ERR_DISPATCH = -11
 TC_ERR_ABI_MISMATCH = -12
 TC_ERR_BUSY = -13
 TC_ERR_AUTH = -14
+TC_ERR_QUORUM = -15
+TC_ERR_MEMBERSHIP_LOST = -16
 TC_ERR_INTERNAL = -99
 
 TC_DTYPE_F16 = 0
@@ -244,7 +246,15 @@ TC_DILOCO_STATE_ABI_VERSION_CURRENT = TC_DILOCO_STATE_ABI_VERSION_3
 TC_DILOCO_QUORUM_FLOOR_DEFAULT = 2
 TC_DILOCO_STATE_V1_HEADER_SIZE = 32
 TC_DILOCO_STATE_V2_HEADER_SIZE = 64
+TC_DILOCO_STATE_V3_HEADER_SIZE = 64
 TC_DILOCO_STATE_V2_DIGEST_BYTES = 32
+
+TC_DILOCO_ROUND_COMPLETE = 0
+TC_DILOCO_ROUND_TOLERATED_DROP = 1
+TC_DILOCO_ROUND_QUORUM_LOST = 2
+TC_DILOCO_ROUND_MEMBERSHIP_LOST = 3
+TC_DILOCO_ROUND_MEMBERSHIP_ABI_VERSION_1 = 1
+TC_DILOCO_ROUND_MEMBERSHIP_ABI_VERSION_CURRENT = TC_DILOCO_ROUND_MEMBERSHIP_ABI_VERSION_1
 
 TC_DILOCO_CAPABILITIES_ABI_VERSION_1 = 1
 TC_DILOCO_CAPABILITIES_ABI_VERSION_CURRENT = TC_DILOCO_CAPABILITIES_ABI_VERSION_1
@@ -584,6 +594,25 @@ class TCDiLoCoConfig(Structure):
         ("async_overlap", c_bool),
         ("tolerate_dropouts", c_bool),
         ("quorum_floor", c_int),
+    ]
+
+
+class TCDiLoCoRoundMembership(Structure):
+    _fields_ = [
+        ("struct_size", c_uint32),
+        ("abi_version", c_uint32),
+        ("round_id", c_uint64),
+        ("arrived_mask", c_uint64),
+        ("dropped_mask", c_uint64),
+        ("world_size", c_uint32),
+        ("arrived_ranks", c_uint32),
+        ("dropped_ranks", c_uint32),
+        ("quorum", c_uint32),
+        ("topology_epoch", c_uint64),
+        ("inner_step_weight_total", c_uint64),
+        ("outcome", c_uint32),
+        ("membership_lost", c_uint32),
+        ("reserved", c_uint64 * 2),
     ]
 
 
@@ -1263,6 +1292,12 @@ if _lib is not None:
         c_void_p, c_size_t, POINTER(c_float), c_size_t,
     ]
     _lib.tc_diloco_signsgd_unpack.restype = c_int
+    _lib.tc_diloco_round_membership_get.argtypes = [
+        c_void_p, POINTER(TCDiLoCoRoundMembership), c_size_t,
+    ]
+    _lib.tc_diloco_round_membership_get.restype = c_int
+    _lib.tc_diloco_membership_lost.argtypes = [c_void_p]
+    _lib.tc_diloco_membership_lost.restype = c_bool
     _lib.tc_status_string.argtypes = [c_int]; _lib.tc_status_string.restype = c_char_p
     _lib.tc_version.argtypes = []; _lib.tc_version.restype = c_char_p
 
@@ -2127,6 +2162,29 @@ def diloco_async_wait(diloco):
 def diloco_async_commit(diloco):
     """Commit a ready async round at the caller's parameter boundary."""
     _check(_lib.tc_diloco_async_commit(_as_handle(diloco)))
+
+
+def diloco_add_lorentz_parameter(diloco, name, theta_local, n_rows, dim, curvature=1.0):
+    """Register a Lorentz hyperboloid L^dim_c parameter with a DiLoCo context."""
+    encoded = name.encode("utf-8") if isinstance(name, str) else bytes(name)
+    _check(_lib.tc_diloco_add_lorentz_parameter(
+        _as_handle(diloco), encoded, _as_handle(theta_local),
+        int(n_rows), int(dim), c_float(float(curvature)),
+    ))
+
+
+def diloco_round_membership_get(diloco):
+    """Return the last dropout-tolerant round's membership record."""
+    record = TCDiLoCoRoundMembership()
+    _check(_lib.tc_diloco_round_membership_get(
+        _as_handle(diloco), byref(record), c_size_t(ctypes.sizeof(record)),
+    ))
+    return record
+
+
+def diloco_membership_lost(diloco):
+    """Return whether this rank lost membership in its DiLoCo group."""
+    return bool(_lib.tc_diloco_membership_lost(_as_handle(diloco)))
 
 
 def diloco_capabilities(

@@ -159,6 +159,23 @@ int main(void) {
     FIELD(tc_diloco_config, compress);
     FIELD(tc_diloco_config, async_overlap);
     FIELD(tc_diloco_config, tolerate_dropouts);
+    FIELD(tc_diloco_config, quorum_floor);
+
+    SIZE(tc_diloco_round_membership);
+    FIELD(tc_diloco_round_membership, struct_size);
+    FIELD(tc_diloco_round_membership, abi_version);
+    FIELD(tc_diloco_round_membership, round_id);
+    FIELD(tc_diloco_round_membership, arrived_mask);
+    FIELD(tc_diloco_round_membership, dropped_mask);
+    FIELD(tc_diloco_round_membership, world_size);
+    FIELD(tc_diloco_round_membership, arrived_ranks);
+    FIELD(tc_diloco_round_membership, dropped_ranks);
+    FIELD(tc_diloco_round_membership, quorum);
+    FIELD(tc_diloco_round_membership, topology_epoch);
+    FIELD(tc_diloco_round_membership, inner_step_weight_total);
+    FIELD(tc_diloco_round_membership, outcome);
+    FIELD(tc_diloco_round_membership, membership_lost);
+    FIELD(tc_diloco_round_membership, reserved);
 
     SIZE(tc_diloco_capabilities);
     FIELD(tc_diloco_capabilities, struct_size);
@@ -311,7 +328,13 @@ def python_layout() -> dict[str, int]:
         "tc_diloco_config": (tc.TCDiLoCoConfig, [
             "inner_steps", "outer_lr", "outer_momentum", "outer_beta2",
             "outer_eps", "outer_optimizer", "compress", "async_overlap",
-            "tolerate_dropouts",
+            "tolerate_dropouts", "quorum_floor",
+        ]),
+        "tc_diloco_round_membership": (tc.TCDiLoCoRoundMembership, [
+            "struct_size", "abi_version", "round_id", "arrived_mask",
+            "dropped_mask", "world_size", "arrived_ranks", "dropped_ranks",
+            "quorum", "topology_epoch", "inner_step_weight_total", "outcome",
+            "membership_lost", "reserved",
         ]),
         "tc_diloco_capabilities": (tc.TCDiLoCoCapabilities, [
             "struct_size", "abi_version", "runtime_version_major",

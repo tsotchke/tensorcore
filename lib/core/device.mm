@@ -314,7 +314,10 @@ extern "C" tc_status_t tc_device_info_get(tc_context* ctx, tc_device_info* out_i
 extern "C" tc_status_t tc_buffer_alloc(tc_context* ctx, size_t bytes, tc_buffer** out) {
     if (!ctx || !out || bytes == 0) return TC_ERR_INVALID_ARG;
     tc_status_t s = tc_buffer_pool_alloc(ctx->buffer_pool, bytes, out);
-    if (s == TC_OK && *out) (*out)->owner = ctx;
+    if (s == TC_OK && *out) {
+        (*out)->owner = ctx;
+        tc_memory_tier_on_buffer_alloc(*out, bytes);
+    }
     return s;
 }
 
@@ -360,6 +363,7 @@ extern "C" tc_status_t tc_buffer_validate(tc_context* ctx,
 
 extern "C" tc_status_t tc_buffer_free(tc_context* ctx, tc_buffer* buf) {
     if (!ctx || !buf || buf->owner != ctx) return TC_ERR_INVALID_ARG;
+    tc_memory_tier_on_buffer_free(buf);
     if (buf->mtl && buf->owns_buffer) {
         tc_buffer_pool_free(ctx->buffer_pool, buf);
     } else {

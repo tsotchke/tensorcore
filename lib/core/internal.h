@@ -108,11 +108,15 @@ TC_INTERNAL_SYMBOL tc_status_t tc_buffer_validate(struct tc_context* ctx,
  * CPU implements these in lib/core/device_cpu.cpp; Metal implements the
  * same handle-preserving storage detach/reallocate path in lib/core/device.mm.
  *
- * Used by lib/core/checkpoint_stub.cpp to actually reclaim memory on
+ * Used by lib/core/checkpoint.cpp to actually reclaim memory on
  * tc_checkpoint_discard rather than just toggling a flag. */
 TC_INTERNAL_SYMBOL tc_status_t tc_buffer_discard_storage(struct tc_buffer* buf);
 TC_INTERNAL_SYMBOL tc_status_t tc_buffer_reallocate_storage(struct tc_buffer* buf);
 TC_INTERNAL_SYMBOL int tc_buffer_is_discarded(const struct tc_buffer* buf);
+
+/* Memory-tiering lifecycle hooks (lib/core/memory_tier.cpp). */
+TC_INTERNAL_SYMBOL void tc_memory_tier_on_buffer_alloc(struct tc_buffer* buf, size_t bytes);
+TC_INTERNAL_SYMBOL void tc_memory_tier_on_buffer_free(struct tc_buffer* buf);
 
 #ifdef __OBJC__
 /* Returns a cached MTLComputePipelineState for `name`. NULL on failure. */

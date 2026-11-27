@@ -859,7 +859,15 @@ static int run_memory_tier_stubs(tc_context* ctx) {
     rc |= expect_status("tier usage",
                         tc_memory_tier_usage(ctx, TC_TIER_L0_DEVICE, &resident, &capacity),
                         TC_OK);
-    if (resident != 0 || capacity != 0) rc = 1;
+    if (resident < 64 || capacity == 0) rc = 1;
+    rc |= expect_status("tier demote l1",
+                        tc_buffer_demote_async(b, TC_TIER_L1_HOST_RAM, NULL), TC_OK);
+    rc |= expect_status("tier get l1", tc_buffer_get_tier(b, &tier), TC_OK);
+    if (tier != TC_TIER_L1_HOST_RAM) rc = 1;
+    rc |= expect_status("tier promote back to l0",
+                        tc_buffer_promote_async(b, TC_TIER_L0_DEVICE, NULL), TC_OK);
+    rc |= expect_status("tier get back l0", tc_buffer_get_tier(b, &tier), TC_OK);
+    if (tier != TC_TIER_L0_DEVICE) rc = 1;
 
     rc |= expect_status("tier get NULL rejects",
                         tc_buffer_get_tier(b, NULL), TC_ERR_INVALID_ARG);

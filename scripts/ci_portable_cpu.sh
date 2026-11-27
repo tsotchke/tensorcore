@@ -370,8 +370,9 @@ try:
     tc.buffer_promote_async(C, "l0")
     tc.buffer_demote_async(C, "l0")
     tc.buffer_tier_sync(C)
-    if tc.memory_tier_usage(ctx, "l0") != (0, 0):
-        raise SystemExit("portable memory tier usage should be zero in the stub baseline")
+    resident_l0, capacity_l0 = tc.memory_tier_usage(ctx, "l0")
+    if resident_l0 < tc.buffer_size(C) or capacity_l0 == 0:
+        raise SystemExit(f"portable memory tier L0 usage unexpected: {(resident_l0, capacity_l0)}")
 
     checkpoint_calls = {"n": 0}
     def recompute(_user_data):

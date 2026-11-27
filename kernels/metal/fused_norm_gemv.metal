@@ -37,7 +37,9 @@ inline float tg_sum32(float local, threadgroup float* scratch, uint tid, uint th
     v = simd_sum(v);
     if (tid == 0) scratch[0] = v;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    return scratch[0];
+    const float result = scratch[0];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return result;
 }
 
 kernel void tc_fused_rmsnorm_gemv_f16(

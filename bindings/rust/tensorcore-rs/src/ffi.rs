@@ -10,6 +10,8 @@ pub const TC_ERR_INVALID_ARG: c_int = -7;
 pub const TC_ERR_ABI_MISMATCH: c_int = -12;
 pub const TC_ERR_BUSY: c_int = -13;
 pub const TC_ERR_AUTH: c_int = -14;
+pub const TC_ERR_QUORUM: c_int = -15;
+pub const TC_ERR_MEMBERSHIP_LOST: c_int = -16;
 pub const TC_ERR_INTERNAL: c_int = -99;
 
 pub const TC_RUNTIME_CAPABILITIES_ABI_VERSION_CURRENT: u32 = 1;
@@ -51,8 +53,13 @@ pub const TC_DILOCO_ASYNC_FAILED: c_int = 3;
 
 pub const TC_DILOCO_STATE_ABI_VERSION_1: u32 = 1;
 pub const TC_DILOCO_STATE_ABI_VERSION_2: u32 = 2;
-pub const TC_DILOCO_STATE_ABI_VERSION_CURRENT: u32 = TC_DILOCO_STATE_ABI_VERSION_2;
+pub const TC_DILOCO_STATE_ABI_VERSION_3: u32 = 3;
+pub const TC_DILOCO_STATE_ABI_VERSION_CURRENT: u32 = TC_DILOCO_STATE_ABI_VERSION_3;
+pub const TC_DILOCO_QUORUM_FLOOR_DEFAULT: c_int = 2;
 pub const TC_DILOCO_CAPABILITIES_ABI_VERSION_CURRENT: u32 = 1;
+pub const TC_DILOCO_ROUND_MEMBERSHIP_ABI_VERSION_1: u32 = 1;
+pub const TC_DILOCO_ROUND_MEMBERSHIP_ABI_VERSION_CURRENT: u32 =
+    TC_DILOCO_ROUND_MEMBERSHIP_ABI_VERSION_1;
 
 pub const TC_DILOCO_STATE_FEATURE_PAYLOAD_SHA256: u64 = 1 << 7;
 pub const TC_DILOCO_STATE_FEATURE_DETERMINISTIC_LAYOUT: u64 = 1 << 8;
@@ -86,6 +93,26 @@ pub struct TcDiLoCoConfig {
     pub compress: c_int,
     pub async_overlap: u8,
     pub tolerate_dropouts: u8,
+    pub quorum_floor: c_int,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TcDiLoCoRoundMembership {
+    pub struct_size: u32,
+    pub abi_version: u32,
+    pub round_id: u64,
+    pub arrived_mask: u64,
+    pub dropped_mask: u64,
+    pub world_size: u32,
+    pub arrived_ranks: u32,
+    pub dropped_ranks: u32,
+    pub quorum: u32,
+    pub topology_epoch: u64,
+    pub inner_step_weight_total: u64,
+    pub outcome: u32,
+    pub membership_lost: u32,
+    pub reserved: [u64; 2],
 }
 
 #[repr(C)]
@@ -289,6 +316,20 @@ extern "C" {
     pub fn tc_diloco_inner_steps_completed(diloco: *const c_void) -> u64;
     pub fn tc_diloco_last_outer_step_seconds(diloco: *const c_void) -> f64;
     pub fn tc_diloco_last_outer_bytes_sent(diloco: *const c_void) -> f64;
+    pub fn tc_diloco_add_lorentz_parameter(
+        diloco: *mut c_void,
+        name: *const c_char,
+        theta_local: *mut c_void,
+        n_rows: c_int,
+        dim: c_int,
+        curvature: c_float,
+    ) -> c_int;
+    pub fn tc_diloco_round_membership_get(
+        diloco: *const c_void,
+        out: *mut TcDiLoCoRoundMembership,
+        out_size: size_t,
+    ) -> c_int;
+    pub fn tc_diloco_membership_lost(diloco: *const c_void) -> bool;
 }
 
 // ---------- Lorentz / hyperboloid ----------

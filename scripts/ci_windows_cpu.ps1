@@ -244,8 +244,9 @@ try:
     tc.buffer_set_tier_hint(buf, "warm")
     if tc.buffer_get_tier(buf) != tc.TC_TIER_L0_DEVICE:
         raise SystemExit("memory tier mismatch")
-    if tc.memory_tier_usage(ctx, "l0") != (0, 0):
-        raise SystemExit("memory tier usage mismatch")
+    resident_l0, capacity_l0 = tc.memory_tier_usage(ctx, "l0")
+    if resident_l0 < 64 or capacity_l0 == 0:
+        raise SystemExit(f"memory tier usage mismatch: {(resident_l0, capacity_l0)}")
 finally:
     if buf is not None:
         tc.buffer_free(ctx, buf)

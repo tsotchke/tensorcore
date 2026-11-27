@@ -31,6 +31,17 @@ if(TC_ENABLE_METAL)
     )
 endif()
 
+add_executable(test_memory_tier test_memory_tier.c)
+target_link_libraries(test_memory_tier PRIVATE tensorcore)
+target_include_directories(test_memory_tier PRIVATE ${CMAKE_SOURCE_DIR}/include)
+add_test(NAME test_memory_tier COMMAND test_memory_tier)
+set_tests_properties(test_memory_tier PROPERTIES TIMEOUT 30)
+if(TC_ENABLE_METAL)
+    set_tests_properties(test_memory_tier PROPERTIES
+        ENVIRONMENT "TC_METALLIB=${TC_METALLIB_PATH}"
+    )
+endif()
+
 # Async DiLoCo is implemented in the platform-independent distributed layer.
 # Keep its snapshot/rebase and peer-loss state-machine coverage enabled on
 # both the portable CPU and Apple/Metal builds.

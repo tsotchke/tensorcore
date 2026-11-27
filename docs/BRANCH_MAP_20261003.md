@@ -1,4 +1,6 @@
-# tensorcore branch map: where the public source, tc-cuda, the split-K decode attention and the DiLoCo work live (status, 2026-10-03)
+# tensorcore branch map: where the public source, tc-cuda, the split-K decode attention and the DiLoCo work live (status, 2026-10-03; **reconciled onto `master` 2026-11-26**)
+
+> **2026-11-26 Update:** All active implementation lines recorded below — `feature/tc-cuda-p1` (`553823c`), `docs/ecosystem-20261003` (`0200324`), `claude/tc-longctx-20260925` / `claude/metal-splitk-attn-20260925` (`a68cdd7`, `tc_attention_decode_splitk`), `claude/diloco-dropout-20260905` (`f266386`, DiLoCo dropout tolerance & v3 state ABI), and `feat/lorentz-adam-riemannian-diloco-20261126` (`7a45ac6`, Lorentz/Stiefel RiemannianAdam, tangent-space Lorentz DiLoCo, and FP8/SignSGD wire codecs) — have been merged and unified onto `master` with full native export + Python ctypes ABI parity. The historical 2026-10-03 table below is preserved for lineage.
 
 Status document, dated. It records which branches of `tensorcore` (GitHub `Tsotchke-Corporation/tensorcore`; public archive `tsotchke/tensorcore`) hold which part of the library as of 2026-10-03, read from `git` on that day. Nothing was built or run. The main checkout is `feature/tc-cuda-p1`; the op that the native qLLM engine links for decode attention on the Atlas `:8005` lane, and the DiLoCo dropout-tolerance implementation, are on branches that have **not** been merged. Merging and pushing are owner-run.
 

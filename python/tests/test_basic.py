@@ -1313,6 +1313,105 @@ def main():
         os.unlink(gguf_path)
     print(f"GGUF wrapper:         {'OK' if gguf_ok else 'FAIL'}")
 
+    def _write_arr(buf_handle, arr):
+        c_arr = np.ascontiguousarray(arr)
+        ctypes.memmove(tc.buffer_map(buf_handle), c_arr.ctypes.data, c_arr.nbytes)
+
+    def _read_arr(buf_handle, shape, dtype):
+        nbytes = int(np.prod(shape)) * np.dtype(dtype).itemsize
+        raw = ctypes.string_at(tc.buffer_map(buf_handle), nbytes)
+        return np.frombuffer(raw, dtype=dtype).reshape(shape).copy()
+
+    # Production memory tiering (L0 -> L1 -> L3 -> L0 byte-exact round-trip).
+    tier_ok = False
+    tbuf = tc.buffer_alloc(ctx, 1024)
+    try:
+        src_vals = np.arange(256, dtype=np.float32) * 0.25 + 1.0
+        _write_arr(tbuf, src_vals)
+        tc.buffer_set_tier_hint(tbuf, "cold")
+        res_l0, cap_l0 = tc.memory_tier_usage(ctx, "l0")
+        tc.buffer_demote_async(tbuf, "l1")
+        t_l1 = tc.buffer_get_tier(tbuf)
+        tc.buffer_demote_async(tbuf, "l3")
+        t_l3 = tc.buffer_get_tier(tbuf)
+        tc.buffer_promote_async(tbuf, "l0")
+        tc.buffer_tier_sync(tbuf)
+        t_l0 = tc.buffer_get_tier(tbuf)
+        rt_vals = _read_arr(tbuf, (256,), np.float32)
+        tier_ok = (
+            res_l0 >= 1024 and cap_l0 > 0 and
+            t_l1 == tc.TC_TIER_L1_HOST_RAM and
+            t_l3 == tc.TC_TIER_L3_LOCAL_NVME and
+            t_l0 == tc.TC_TIER_L0_DEVICE and
+            bool(np.array_equal(src_vals, rt_vals))
+        )
+    finally:
+        tc.buffer_free(ctx, tbuf)
+    print(f"Memory tier L0/L1/L3: {'OK' if tier_ok else 'FAIL'}")
+
+    # Lorentz & Stiefel RiemannianAdam + Lorentz DiLoCo + dropout membership API.
+    manifold_ok = False
+    lp = tc.buffer_alloc(ctx, 4 * 4 * 4)
+    lg = tc.buffer_alloc(ctx, 4 * 4 * 4)
+    lm = tc.buffer_alloc(ctx, 4 * 4 * 4)
+    lv = tc.buffer_alloc(ctx, 4 * 4 * 4)
+    sp = tc.buffer_alloc(ctx, 4 * 4 * 4)
+    sg = tc.buffer_alloc(ctx, 4 * 4 * 4)
+    sm = tc.buffer_alloc(ctx, 4 * 4 * 4)
+    sv = tc.buffer_alloc(ctx, 4 * 4 * 4)
+    l_dist = None
+    l_dl = None
+    try:
+        l_init = np.full((4, 4), 0.1, dtype=np.float32)
+        _write_arr(lp, l_init)
+        _write_arr(lg, np.full((4, 4), 0.05, dtype=np.float32))
+        _write_arr(lm, np.zeros((4, 4), dtype=np.float32))
+        _write_arr(lv, np.zeros((4, 4), dtype=np.float32))
+        tc.riemannian_adam_step_lorentz(
+            ctx, lp, lg, lm, lv, 4, 4, 1.0,
+            1e-2, 0.9, 0.999, 1e-8, 0.0, 1.0, 0.1, 0.001,
+        )
+        l_after = _read_arr(lp, (4, 4), np.float32)
+
+        _write_arr(sp, np.eye(4, dtype=np.float32))
+        _write_arr(sg, np.full((4, 4), 0.02, dtype=np.float32))
+        _write_arr(sm, np.zeros((4, 4), dtype=np.float32))
+        _write_arr(sv, np.zeros((4, 4), dtype=np.float32))
+        tc.riemannian_adam_step_stiefel(
+            ctx, sp, sg, sm, sv, 4, 4,
+            1e-2, 0.9, 0.999, 1e-8, 0.0, 0.1, 0.001,
+        )
+        s_after = _read_arr(sp, (4, 4), np.float32)
+        s_orth_err = float(np.max(np.abs(s_after @ s_after.T - np.eye(4, dtype=np.float32))))
+
+        l_dist = tc.dist_init(ctx, tc.TC_DIST_SINGLE, 1, 0)
+        l_cfg = tc.diloco_config(inner_steps=1, outer_lr=0.5, compress=tc.TC_DILOCO_COMPRESS_FP8)
+        l_dl = tc.diloco_init(l_dist, l_cfg)
+        tc.diloco_add_lorentz_parameter(l_dl, "lorentz_w", lp, 4, 4, 1.0)
+        _write_arr(lp, l_after + np.float32(0.05))
+        tc.diloco_apply_outer(l_dl)
+        rm = tc.diloco_round_membership_get(l_dl)
+        lost = tc.diloco_membership_lost(l_dl)
+        l_synced = _read_arr(lp, (4, 4), np.float32)
+
+        manifold_ok = (
+            bool(np.all(np.isfinite(l_after))) and
+            not bool(np.allclose(l_after, l_init)) and
+            bool(np.all(np.isfinite(s_after))) and
+            s_orth_err < 1e-4 and
+            bool(np.all(np.isfinite(l_synced))) and
+            rm.abi_version == tc.TC_DILOCO_ROUND_MEMBERSHIP_ABI_VERSION_1 and
+            not lost
+        )
+    finally:
+        if l_dl:
+            tc.diloco_finalize(l_dl)
+        if l_dist:
+            tc.dist_finalize(l_dist)
+        for h in (lp, lg, lm, lv, sp, sg, sm, sv):
+            tc.buffer_free(ctx, h)
+    print(f"Lorentz/Stiefel/DiL:  {'OK' if manifold_ok else 'FAIL'}")
+
     tc.buffer_free(ctx, a)
     tc.buffer_free(ctx, b)
     tc.buffer_free(ctx, c)
@@ -1339,6 +1438,8 @@ def main():
         q8_ok and
         training_ok and
         gguf_ok and
+        tier_ok and
+        manifold_ok and
         owned_ok
     )
     return 0 if ok else 5
