@@ -666,10 +666,15 @@ bool tc_addmm_shape_eligible(const at::Tensor& self, const at::Tensor& mat1,
     if (mat1.dtype() != torch::kFloat32 && mat1.dtype() != torch::kBFloat16) return false;
     if (mat1.dim() != 2 || mat2.dim() != 2) return false;
     if (mat1.size(1) != mat2.size(0)) return false;
-    if (!(mat1.device().is_cuda() && mat2.device().is_cuda() && self.device().is_cuda())) return false;
-    if (mat1.device().index() != mat2.device().index()) return false;
-    if (mat1.device().index() != self.device().index()) return false;
-    return true;
+    if (mat1.device().is_cuda() && mat2.device().is_cuda() && self.device().is_cuda()) {
+        return mat1.device().index() == mat2.device().index() &&
+               mat1.device().index() == self.device().index() &&
+               tc_cuda_bridge_available();
+    }
+    if (mat1.device().is_cpu() && mat2.device().is_cpu() && self.device().is_cpu()) {
+        return true;
+    }
+    return false;
 }
 
 at::Tensor tc_addmm_forward(const at::Tensor& self, const at::Tensor& mat1,
@@ -720,15 +725,15 @@ public:
             at::Tensor mat1,
             at::Tensor mat2,
             double alpha,
-            double beta) {
+            double beta,
+            bool explicit_call = false) {
         ctx->save_for_backward({mat1, mat2});
         ctx->saved_data["alpha"] = alpha;
         ctx->saved_data["beta"]  = beta;
         ctx->saved_data["self_dim"] = (int64_t)self.dim();
 
         const bool engaged =
-            g_default_matmul.load(std::memory_order_acquire) &&
-            tc_cuda_bridge_available() &&
+            (explicit_call || g_default_matmul.load(std::memory_order_acquire)) &&
             tc_addmm_shape_eligible(self, mat1, mat2);
         if (engaged) {
             return tc_addmm_forward(self, mat1, mat2, (float)alpha, (float)beta);
@@ -757,7 +762,7 @@ public:
         auto grad_mat1 = at::matmul(grad_C, mat2_T).mul_((float)alpha);
         auto grad_mat2 = at::matmul(mat1_T, grad_C).mul_((float)alpha);
 
-        return {grad_self, grad_mat1, grad_mat2, at::Tensor(), at::Tensor()};
+        return {grad_self, grad_mat1, grad_mat2, at::Tensor(), at::Tensor(), at::Tensor()};
     }
 };
 
@@ -768,7 +773,18 @@ at::Tensor tc_addmm_dispatch(const at::Tensor& self, const at::Tensor& mat1,
                              const at::Tensor& mat2,
                              const at::Scalar& beta, const at::Scalar& alpha) {
     return TCAddmmAutogradFunction::apply(
-        self, mat1, mat2, alpha.toDouble(), beta.toDouble());
+        self, mat1, mat2, alpha.toDouble(), beta.toDouble(), false);
+}
+
+at::Tensor tc_addmm_explicit(const at::Tensor& self, const at::Tensor& mat1,
+                             const at::Tensor& mat2,
+                             double beta = 1.0, double alpha = 1.0) {
+    TORCH_CHECK(tc_addmm_shape_eligible(self, mat1, mat2),
+                "tc_addmm: inputs not eligible");
+    if (self.requires_grad() || mat1.requires_grad() || mat2.requires_grad()) {
+        return TCAddmmAutogradFunction::apply(self, mat1, mat2, alpha, beta, true);
+    }
+    return tc_addmm_forward(self, mat1, mat2, (float)alpha, (float)beta);
 }
 
 bool tc_baddbmm_shape_eligible(const at::Tensor& self,
@@ -782,8 +798,15 @@ bool tc_baddbmm_shape_eligible(const at::Tensor& self,
     if (batch1.size(0) != self.size(0)) return false;
     if (batch1.size(2) != batch2.size(1)) return false;
     if (self.size(1) != batch1.size(1) || self.size(2) != batch2.size(2)) return false;
-    if (!(batch1.device().is_cuda() && batch2.device().is_cuda() && self.device().is_cuda())) return false;
-    return true;
+    if (batch1.device().is_cuda() && batch2.device().is_cuda() && self.device().is_cuda()) {
+        return batch1.device().index() == batch2.device().index() &&
+               batch1.device().index() == self.device().index() &&
+               tc_cuda_bridge_available();
+    }
+    if (batch1.device().is_cpu() && batch2.device().is_cpu() && self.device().is_cpu()) {
+        return true;
+    }
+    return false;
 }
 
 at::Tensor tc_baddbmm_forward(const at::Tensor& self, const at::Tensor& batch1,
@@ -819,13 +842,13 @@ public:
             at::Tensor batch1,
             at::Tensor batch2,
             double alpha,
-            double beta) {
+            double beta,
+            bool explicit_call = false) {
         ctx->save_for_backward({batch1, batch2});
         ctx->saved_data["alpha"] = alpha;
         ctx->saved_data["beta"]  = beta;
         const bool engaged =
-            g_default_matmul.load(std::memory_order_acquire) &&
-            tc_cuda_bridge_available() &&
+            (explicit_call || g_default_matmul.load(std::memory_order_acquire)) &&
             tc_baddbmm_shape_eligible(self, batch1, batch2);
         if (engaged) {
             return tc_baddbmm_forward(self, batch1, batch2, (float)alpha, (float)beta);
@@ -845,7 +868,7 @@ public:
         auto grad_self   = grad_C.mul(beta);
         auto grad_batch1 = at::bmm(grad_C, batch2.transpose(1, 2)).mul_((float)alpha);
         auto grad_batch2 = at::bmm(batch1.transpose(1, 2), grad_C).mul_((float)alpha);
-        return {grad_self, grad_batch1, grad_batch2, at::Tensor(), at::Tensor()};
+        return {grad_self, grad_batch1, grad_batch2, at::Tensor(), at::Tensor(), at::Tensor()};
     }
 };
 
@@ -853,7 +876,18 @@ at::Tensor tc_baddbmm_dispatch(const at::Tensor& self, const at::Tensor& batch1,
                                const at::Tensor& batch2,
                                const at::Scalar& beta, const at::Scalar& alpha) {
     return TCBaddbmmAutogradFunction::apply(
-        self, batch1, batch2, alpha.toDouble(), beta.toDouble());
+        self, batch1, batch2, alpha.toDouble(), beta.toDouble(), false);
+}
+
+at::Tensor tc_baddbmm_explicit(const at::Tensor& self, const at::Tensor& batch1,
+                               const at::Tensor& batch2,
+                               double beta = 1.0, double alpha = 1.0) {
+    TORCH_CHECK(tc_baddbmm_shape_eligible(self, batch1, batch2),
+                "tc_baddbmm: inputs not eligible");
+    if (self.requires_grad() || batch1.requires_grad() || batch2.requires_grad()) {
+        return TCBaddbmmAutogradFunction::apply(self, batch1, batch2, alpha, beta, true);
+    }
+    return tc_baddbmm_forward(self, batch1, batch2, (float)alpha, (float)beta);
 }
 
 at::Tensor tc_matmul_dispatch(const at::Tensor& A, const at::Tensor& B) {
@@ -1026,6 +1060,15 @@ at::Tensor tc_bmm_dispatch_cpu(const at::Tensor& A, const at::Tensor& B) {
         return tc_bmm_fp32(A, B);
     }
     return tc_bmm_fallback(A, B);
+}
+
+at::Tensor tc_bmm_explicit(const at::Tensor& A, const at::Tensor& B) {
+    TORCH_CHECK(tc_bmm_eligible(A, B),
+                "tc_bmm: inputs not eligible");
+    if (A.requires_grad() || B.requires_grad()) {
+        return TCBmmAutogradFunction::apply(A, B);
+    }
+    return tc_bmm_fp32(A, B);
 }
 
 class TCMatmulAutogradFunction
@@ -1546,6 +1589,16 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           "tc_matmul(A: Tensor[fp32|bf16, MxK], B: Tensor[fp32|bf16, KxN]) -> Tensor[MxN]");
     m.def("matmul_bf16", &tc_matmul_bf16,
           "tc_matmul_bf16(A: Tensor[bf16, MxK], B: Tensor[bf16, KxN]) -> Tensor[bf16, MxN]");
+    m.def("bmm", &tc_bmm_explicit,
+          "Explicit opt-in TensorCore batched matmul (B,M,K) @ (B,K,N) -> (B,M,N) with autograd");
+    m.def("addmm", &tc_addmm_explicit,
+          py::arg("self"), py::arg("mat1"), py::arg("mat2"),
+          py::arg("beta") = 1.0, py::arg("alpha") = 1.0,
+          "Explicit opt-in TensorCore addmm: beta * self + alpha * (mat1 @ mat2) with autograd");
+    m.def("baddbmm", &tc_baddbmm_explicit,
+          py::arg("self"), py::arg("batch1"), py::arg("batch2"),
+          py::arg("beta") = 1.0, py::arg("alpha") = 1.0,
+          "Explicit opt-in TensorCore batched addmm with autograd");
     m.def("to_tensorcore", &tc_to_tensorcore,
           "Copy a CPU fp32/bf16 tensor into tensorcore PrivateUse1 host memory");
     m.def("to_cpu", &tc_to_cpu,

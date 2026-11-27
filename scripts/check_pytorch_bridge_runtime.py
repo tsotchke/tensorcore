@@ -222,10 +222,72 @@ def main() -> int:
     except Exception as exc:
         results["einsum_attention_qkt"] = {"error": f"{type(exc).__name__}: {exc}", "passed": False}
 
-    # NOTE: addmm + baddbmm probes deferred — their custom autograd
-    # Functions don't propagate gradient correctly through transpose views
-    # of weight tensors. The matmul + bmm hooks cover the bulk of training
-    # substrate engagement (3-D matmul Linear path + attention bmm).
+    # === Explicit opt-in bmm / addmm / baddbmm probes (with autograd) ===
+    try:
+        torch.manual_seed(2026)
+        B1 = torch.randn(3, 16, 24, device=device, dtype=torch.float32, requires_grad=True)
+        B2 = torch.randn(3, 24, 12, device=device, dtype=torch.float32, requires_grad=True)
+        B1_ref = B1.detach().clone().requires_grad_(True)
+        B2_ref = B2.detach().clone().requires_grad_(True)
+        out_bmm = tct.bmm(B1, B2)
+        out_bmm.sum().backward()
+        ref_bmm = torch.bmm(B1_ref, B2_ref)
+        ref_bmm.sum().backward()
+        bmm_rel = (out_bmm - ref_bmm).abs().max().item() / max(ref_bmm.norm().item(), 1e-12)
+        bmm_g1 = (B1.grad - B1_ref.grad).abs().max().item() / max(B1_ref.grad.norm().item(), 1e-12)
+        bmm_g2 = (B2.grad - B2_ref.grad).abs().max().item() / max(B2_ref.grad.norm().item(), 1e-12)
+        results["explicit_bmm_autograd"] = {
+            "rel_diff_fwd": bmm_rel,
+            "rel_diff_grad_a": bmm_g1,
+            "rel_diff_grad_b": bmm_g2,
+            "passed": max(bmm_rel, bmm_g1, bmm_g2) <= args.rel_tolerance,
+        }
+
+        bias = torch.randn(16, device=device, dtype=torch.float32, requires_grad=True)
+        M1 = torch.randn(12, 24, device=device, dtype=torch.float32, requires_grad=True)
+        M2 = torch.randn(24, 16, device=device, dtype=torch.float32, requires_grad=True)
+        bias_r = bias.detach().clone().requires_grad_(True)
+        M1_r = M1.detach().clone().requires_grad_(True)
+        M2_r = M2.detach().clone().requires_grad_(True)
+        out_addmm = tct.addmm(bias, M1, M2, 0.5, 1.5)
+        out_addmm.sum().backward()
+        ref_addmm = torch.addmm(bias_r, M1_r, M2_r, beta=0.5, alpha=1.5)
+        ref_addmm.sum().backward()
+        addmm_rel = (out_addmm - ref_addmm).abs().max().item() / max(ref_addmm.norm().item(), 1e-12)
+        addmm_gb = (bias.grad - bias_r.grad).abs().max().item() / max(bias_r.grad.norm().item(), 1e-12)
+        addmm_g1 = (M1.grad - M1_r.grad).abs().max().item() / max(M1_r.grad.norm().item(), 1e-12)
+        addmm_g2 = (M2.grad - M2_r.grad).abs().max().item() / max(M2_r.grad.norm().item(), 1e-12)
+        results["explicit_addmm_autograd"] = {
+            "rel_diff_fwd": addmm_rel,
+            "rel_diff_grad_bias": addmm_gb,
+            "rel_diff_grad_m1": addmm_g1,
+            "rel_diff_grad_m2": addmm_g2,
+            "passed": max(addmm_rel, addmm_gb, addmm_g1, addmm_g2) <= args.rel_tolerance,
+        }
+
+        S3 = torch.randn(3, 12, 16, device=device, dtype=torch.float32, requires_grad=True)
+        A3 = torch.randn(3, 12, 24, device=device, dtype=torch.float32, requires_grad=True)
+        B3 = torch.randn(3, 24, 16, device=device, dtype=torch.float32, requires_grad=True)
+        S3_r = S3.detach().clone().requires_grad_(True)
+        A3_r = A3.detach().clone().requires_grad_(True)
+        B3_r = B3.detach().clone().requires_grad_(True)
+        out_badd = tct.baddbmm(S3, A3, B3, 0.25, 0.75)
+        out_badd.sum().backward()
+        ref_badd = torch.baddbmm(S3_r, A3_r, B3_r, beta=0.25, alpha=0.75)
+        ref_badd.sum().backward()
+        badd_rel = (out_badd - ref_badd).abs().max().item() / max(ref_badd.norm().item(), 1e-12)
+        badd_gs = (S3.grad - S3_r.grad).abs().max().item() / max(S3_r.grad.norm().item(), 1e-12)
+        badd_ga = (A3.grad - A3_r.grad).abs().max().item() / max(A3_r.grad.norm().item(), 1e-12)
+        badd_gb = (B3.grad - B3_r.grad).abs().max().item() / max(B3_r.grad.norm().item(), 1e-12)
+        results["explicit_baddbmm_autograd"] = {
+            "rel_diff_fwd": badd_rel,
+            "rel_diff_grad_self": badd_gs,
+            "rel_diff_grad_b1": badd_ga,
+            "rel_diff_grad_b2": badd_gb,
+            "passed": max(badd_rel, badd_gs, badd_ga, badd_gb) <= args.rel_tolerance,
+        }
+    except Exception as exc:
+        results["explicit_ops_autograd"] = {"error": f"{type(exc).__name__}: {exc}", "passed": False}
 
     tct.set_default_matmul(False)
 

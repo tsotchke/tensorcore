@@ -263,6 +263,9 @@ if not _PYTORCH_BACKEND_REGISTERED and _PRIVATEUSE1_FAILURE_REASON:
     )
 
 from ._C import (  # noqa: E402
+    addmm,
+    baddbmm,
+    bmm,
     cuda_bridge_available,
     default_matmul_enabled,
     is_matmul_eligible,
@@ -281,6 +284,9 @@ from ._C import (  # noqa: E402
 )
 
 __all__ = [
+    "addmm",
+    "baddbmm",
+    "bmm",
     "cuda_bridge_available",
     "default_matmul_enabled",
     "is_matmul_eligible",
