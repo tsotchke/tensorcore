@@ -17,6 +17,8 @@ const char* tc_status_string(tc_status_t s) {
         case TC_ERR_ABI_MISMATCH:        return "ABI version mismatch";
         case TC_ERR_BUSY:                return "operation busy or result pending";
         case TC_ERR_AUTH:                return "transport authentication failed";
+        case TC_ERR_QUORUM:              return "dropout-tolerant round lost quorum";
+        case TC_ERR_MEMBERSHIP_LOST:     return "rank lost the group mid-round";
         case TC_ERR_INTERNAL:            return "internal error";
     }
     return "unknown status";

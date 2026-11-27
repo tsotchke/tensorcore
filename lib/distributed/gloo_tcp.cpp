@@ -1537,6 +1537,366 @@ extern "C" TC_GLOO_HIDDEN int tc_gloo_sparse_allreduce(GlooState* s, int world_s
     return 0;
 }
 
+/* ------------------------------------------------------------------------
+ * Elastic star reduction for dropout-tolerant DiLoCo.
+ *
+ * The plain sparse all-reduce above already roots at rank 0, so the anchor
+ * is a natural reduction root. What it cannot do is survive a peer that
+ * disappears: one failed read fails the round for everyone.
+ *
+ * This entry point makes the loss a membership event instead. Each peer
+ * submits (round id, parameter sequence, inner-step weight, payload); the
+ * anchor reads every member it still believes in, and any read that fails
+ * clears that rank from the membership rather than failing the call. The
+ * anchor always drains every remaining member before it decides anything,
+ * because a peer blocked writing a payload nobody is reading cannot be
+ * told to stop.
+ *
+ * The decision is then one of three replies:
+ *
+ *   RESULT   membership was unchanged. The reply carries the weighted sum
+ *            over the members, in ascending rank order, and the weight
+ *            total to divide it by. Anchor and peers divide identically,
+ *            so every survivor lands on bit-identical weights.
+ *   RESTART  membership shrank. The topology epoch is incremented and the
+ *            survivors are told to recompute the round from parameter
+ *            zero against the reduced cohort. Whatever partial work the
+ *            lost rank contributed is discarded with the attempt.
+ *   QUORUM   the survivors are fewer than the quorum floor. Nobody moves
+ *            their weights.
+ *
+ * Return: 0 RESULT, 1 RESTART, 2 QUORUM, -1 local or protocol error,
+ * -2 this rank lost the group.
+ * ------------------------------------------------------------------------ */
+
+namespace {
+
+constexpr size_t kElasticRequestBytes = 32;
+constexpr size_t kElasticReplyBytes = 32;
+
+constexpr uint32_t kElasticStatusResult = 0;
+constexpr uint32_t kElasticStatusRestart = 1;
+constexpr uint32_t kElasticStatusQuorum = 2;
+
+constexpr uint32_t kElasticFlagSparse = 1u;
+
+/* Bound how long the anchor waits on one member before calling it gone. A
+ * preempted VM often leaves the socket open rather than closing it, so an
+ * idle deadline is what turns "gone" into an observable event. The clock
+ * is per read syscall, so a slow but live WAN peer keeps resetting it. */
+int elastic_idle_timeout_ms(void) {
+    const char* value = std::getenv("TC_DILOCO_ROUND_IDLE_TIMEOUT_SEC");
+    if (value && *value) {
+        char* end = nullptr;
+        const long parsed = std::strtol(value, &end, 10);
+        if (end && *end == '\0' && parsed >= 0 && parsed <= 86400) {
+            return (int)(parsed * 1000);
+        }
+    }
+    return 120 * 1000;
+}
+
+void store_le64_bytes(uint8_t* out, uint64_t value) {
+    for (unsigned i = 0; i < 8; ++i) out[i] = (uint8_t)(value >> (8 * i));
+}
+
+uint32_t load_le32_bytes(const uint8_t* in) {
+    return (uint32_t)in[0] | ((uint32_t)in[1] << 8) |
+           ((uint32_t)in[2] << 16) | ((uint32_t)in[3] << 24);
+}
+
+uint64_t load_le64_bytes(const uint8_t* in) {
+    uint64_t value = 0;
+    for (unsigned i = 0; i < 8; ++i) value |= (uint64_t)in[i] << (8 * i);
+    return value;
+}
+
+unsigned elastic_popcount(uint64_t mask) {
+    unsigned count = 0;
+    while (mask) { mask &= mask - 1; ++count; }
+    return count;
+}
+
+/* A write to a socket whose peer is already gone must not take the process
+ * down with SIGPIPE; the whole point here is to survive that peer. */
+void elastic_disable_sigpipe(tc_socket_t fd) {
+#if defined(SO_NOSIGPIPE)
+    const int on = 1;
+    (void)::setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof(on));
+#else
+    (void)fd;
+#endif
+}
+
+bool elastic_write_all(tc_socket_t fd, const void* data, size_t bytes) {
+#if defined(MSG_NOSIGNAL)
+    const uint8_t* p = (const uint8_t*)data;
+    while (bytes > 0) {
+        const size_t chunk = std::min(bytes, (size_t)0x3fffffff);
+        const ssize_t n = ::send(fd, p, chunk, MSG_NOSIGNAL);
+        if (n <= 0) {
+            if (socket_interrupted(socket_last_error())) continue;
+            return false;
+        }
+        p += n;
+        bytes -= (size_t)n;
+    }
+    return true;
+#else
+    return write_all(fd, data, bytes);
+#endif
+}
+
+/* Turn a submitted payload into a dense fp32 vector. Sparse payloads carry
+ * the same (n_total, n_kept, [idx, fp16, pad]) layout the sparse all-reduce
+ * uses; dense payloads are the fp32 delta itself. */
+bool elastic_decode(const uint8_t* payload, size_t bytes, bool sparse,
+                    float* out, size_t n_total) {
+    if (!sparse) {
+        size_t dense_bytes = 0;
+        if (!checked_f32_bytes(n_total, &dense_bytes) || bytes != dense_bytes) {
+            return false;
+        }
+        std::memcpy(out, payload, dense_bytes);
+        return true;
+    }
+    std::memset(out, 0, n_total * sizeof(float));
+    if (bytes < 8) return false;
+    uint32_t declared_total = 0;
+    uint32_t kept = 0;
+    std::memcpy(&declared_total, payload + 0, 4);
+    std::memcpy(&kept, payload + 4, 4);
+    if (declared_total != (uint32_t)n_total) return false;
+    if ((size_t)kept > (bytes - 8) / 8) return false;
+    const uint8_t* entries = payload + 8;
+    for (uint32_t k = 0; k < kept; ++k) {
+        uint32_t index = 0;
+        uint16_t value = 0;
+        std::memcpy(&index, entries + (size_t)k * 8 + 0, 4);
+        std::memcpy(&value, entries + (size_t)k * 8 + 4, 2);
+        if (index >= n_total) return false;
+        out[index] = f16_to_f32_gloo(value);
+    }
+    return true;
+}
+
+void elastic_fill_reply(uint8_t* reply, uint32_t status, uint32_t arrived,
+                        uint64_t member_mask, uint64_t weight_total,
+                        uint64_t topology_epoch) {
+    store_le32(reply + 0, status);
+    store_le32(reply + 4, arrived);
+    store_le64_bytes(reply + 8, member_mask);
+    store_le64_bytes(reply + 16, weight_total);
+    store_le64_bytes(reply + 24, topology_epoch);
+}
+
+}  // namespace
+
+extern "C" TC_GLOO_HIDDEN int tc_gloo_diloco_elastic_step(
+    GlooState* s, int world_size, int rank,
+    uint64_t round_id, uint32_t seq, uint64_t weight, int sparse,
+    const void* payload_in, size_t payload_bytes,
+    float* dense_out, size_t n_total,
+    uint32_t quorum,
+    uint64_t* inout_member_mask,
+    uint64_t* inout_topology_epoch,
+    uint64_t* out_weight_total,
+    uint64_t* out_late_loss_mask) {
+    if (!s || !payload_in || !dense_out || !inout_member_mask ||
+        !inout_topology_epoch || !out_weight_total || !out_late_loss_mask ||
+        world_size < 1 || world_size > 64 || rank < 0 || rank >= world_size ||
+        weight == 0 || n_total == 0 || n_total > 0xffffffffu ||
+        payload_bytes > 0xffffffffu) {
+        return -1;
+    }
+    size_t dense_bytes = 0;
+    if (!checked_f32_bytes(n_total, &dense_bytes)) return -1;
+    *out_late_loss_mask = 0;
+
+    if (rank != 0) {
+        uint8_t request[kElasticRequestBytes];
+        store_le64_bytes(request + 0, round_id);
+        store_le32(request + 8, seq);
+        store_le32(request + 12, (uint32_t)payload_bytes);
+        store_le64_bytes(request + 16, weight);
+        store_le32(request + 24, (uint32_t)n_total);
+        store_le32(request + 28, sparse ? kElasticFlagSparse : 0u);
+
+        const tc_socket_t anchor_fd = s->peer_conns[0];
+        elastic_disable_sigpipe(anchor_fd);
+        if (!elastic_write_all(anchor_fd, request, sizeof(request)) ||
+            !elastic_write_all(anchor_fd, payload_in, payload_bytes)) {
+            return -2;
+        }
+        uint8_t reply[kElasticReplyBytes];
+        if (!read_all(anchor_fd, reply, sizeof(reply))) return -2;
+        const uint32_t status = load_le32_bytes(reply + 0);
+        *inout_member_mask = load_le64_bytes(reply + 8);
+        *out_weight_total = load_le64_bytes(reply + 16);
+        *inout_topology_epoch = load_le64_bytes(reply + 24);
+        if (status == kElasticStatusRestart) return 1;
+        if (status == kElasticStatusQuorum) return 2;
+        if (status != kElasticStatusResult) return -1;
+        if (*out_weight_total == 0) return -1;
+        if (!read_all(anchor_fd, dense_out, dense_bytes)) return -2;
+        return 0;
+    }
+
+    /* Anchor. */
+    const uint64_t entry_mask = *inout_member_mask;
+    if ((entry_mask & UINT64_C(1)) == 0) return -1;
+
+    std::vector<float> own(n_total, 0.0f);
+    if (!elastic_decode((const uint8_t*)payload_in, payload_bytes,
+                        sparse != 0, own.data(), n_total)) {
+        return -1;
+    }
+
+    /* Keep each member's payload in the form it arrived in and decode it
+     * once, during accumulation. Holding a decoded dense vector per rank
+     * would cost world_size * 4N bytes at the anchor, which for a top-k
+     * round is three orders of magnitude more than the payloads
+     * themselves. */
+    std::vector<std::vector<uint8_t>> arrived_payload((size_t)world_size);
+    std::vector<uint64_t> arrived_weight((size_t)world_size, 0);
+    uint64_t surviving_mask = entry_mask;
+
+    /* The largest payload this round could legitimately carry. A member
+     * that announces more than that is not describing this round, and its
+     * length must not become an allocation. */
+    const size_t max_payload_bytes =
+        sparse ? (8u + 8u * n_total) : dense_bytes;
+
+    const int idle_timeout_ms = elastic_idle_timeout_ms();
+    for (int r = 1; r < world_size; ++r) {
+        if ((entry_mask & (UINT64_C(1) << r)) == 0) continue;
+        const tc_socket_t peer_fd = s->peer_conns[r];
+        elastic_disable_sigpipe(peer_fd);
+        if (idle_timeout_ms > 0) socket_set_auth_timeout(peer_fd, idle_timeout_ms);
+
+        bool ok = true;
+        uint8_t request[kElasticRequestBytes];
+        if (!read_all(peer_fd, request, sizeof(request))) {
+            ok = false;
+        } else {
+            const uint64_t peer_round = load_le64_bytes(request + 0);
+            const uint32_t peer_seq = load_le32_bytes(request + 8);
+            const uint32_t peer_bytes = load_le32_bytes(request + 12);
+            const uint64_t peer_weight = load_le64_bytes(request + 16);
+            const uint32_t peer_total = load_le32_bytes(request + 24);
+            const uint32_t peer_flags = load_le32_bytes(request + 28);
+            /* A member that speaks a different round, sequence, shape or
+             * encoding is not a member of this round. Treat it as lost
+             * rather than folding an unintelligible delta into the
+             * weights. */
+            if (peer_round != round_id || peer_seq != seq ||
+                peer_total != (uint32_t)n_total || peer_weight == 0 ||
+                (size_t)peer_bytes > max_payload_bytes ||
+                ((peer_flags & kElasticFlagSparse) != 0) != (sparse != 0)) {
+                ok = false;
+            } else {
+                std::vector<uint8_t> payload((size_t)peer_bytes);
+                if (peer_bytes > 0 &&
+                    !read_all(peer_fd, payload.data(), peer_bytes)) {
+                    ok = false;
+                } else {
+                    arrived_payload[(size_t)r] = std::move(payload);
+                    arrived_weight[(size_t)r] = peer_weight;
+                }
+            }
+        }
+        if (idle_timeout_ms > 0) socket_clear_auth_timeout(peer_fd);
+        if (!ok) {
+            surviving_mask &= ~(UINT64_C(1) << r);
+            arrived_payload[(size_t)r].clear();
+            arrived_weight[(size_t)r] = 0;
+        }
+    }
+
+    const unsigned surviving = elastic_popcount(surviving_mask);
+    const bool membership_changed = surviving_mask != entry_mask;
+    const bool below_quorum = surviving < quorum;
+
+    if (membership_changed || below_quorum) {
+        /* Re-forming is a topology change; say so before telling anyone. */
+        if (membership_changed) *inout_topology_epoch += 1;
+        const uint32_t status = below_quorum ? kElasticStatusQuorum
+                                             : kElasticStatusRestart;
+        uint8_t reply[kElasticReplyBytes];
+        elastic_fill_reply(reply, status, surviving, surviving_mask, 0,
+                           *inout_topology_epoch);
+        for (int r = 1; r < world_size; ++r) {
+            if ((surviving_mask & (UINT64_C(1) << r)) == 0) continue;
+            if (!elastic_write_all(s->peer_conns[r], reply, sizeof(reply))) {
+                *out_late_loss_mask |= (UINT64_C(1) << r);
+            }
+        }
+        *inout_member_mask = surviving_mask;
+        return below_quorum ? 2 : 1;
+    }
+
+    /* Weighted sum in ascending rank order. The anchor's own contribution
+     * comes first so every rank -- and any independent reimplementation --
+     * accumulates in the same order and lands on the same bits. */
+    uint64_t weight_total = weight;
+    for (size_t i = 0; i < n_total; ++i) {
+        dense_out[i] = (float)weight * own[i];
+    }
+    std::vector<float> decoded;
+    for (int r = 1; r < world_size; ++r) {
+        if ((surviving_mask & (UINT64_C(1) << r)) == 0) continue;
+        const std::vector<uint8_t>& payload = arrived_payload[(size_t)r];
+        decoded.assign(n_total, 0.0f);
+        if (!elastic_decode(payload.data(), payload.size(), sparse != 0,
+                            decoded.data(), n_total)) {
+            /* The bytes arrived but do not decode. Averaging an
+             * unintelligible delta into the weights is worse than losing
+             * the round, so re-form without this rank instead. */
+            surviving_mask &= ~(UINT64_C(1) << r);
+            *inout_topology_epoch += 1;
+            const unsigned left = elastic_popcount(surviving_mask);
+            const bool lost_quorum = left < quorum;
+            uint8_t reply[kElasticReplyBytes];
+            elastic_fill_reply(reply,
+                               lost_quorum ? kElasticStatusQuorum
+                                           : kElasticStatusRestart,
+                               left, surviving_mask, 0, *inout_topology_epoch);
+            for (int peer = 1; peer < world_size; ++peer) {
+                if ((surviving_mask & (UINT64_C(1) << peer)) == 0) continue;
+                if (!elastic_write_all(s->peer_conns[peer], reply,
+                                       sizeof(reply))) {
+                    *out_late_loss_mask |= (UINT64_C(1) << peer);
+                }
+            }
+            *inout_member_mask = surviving_mask;
+            return lost_quorum ? 2 : 1;
+        }
+        const float peer_weight = (float)arrived_weight[(size_t)r];
+        for (size_t i = 0; i < n_total; ++i) {
+            dense_out[i] += peer_weight * decoded[i];
+        }
+        weight_total += arrived_weight[(size_t)r];
+    }
+
+    uint8_t reply[kElasticReplyBytes];
+    elastic_fill_reply(reply, kElasticStatusResult, surviving, surviving_mask,
+                       weight_total, *inout_topology_epoch);
+    for (int r = 1; r < world_size; ++r) {
+        if ((surviving_mask & (UINT64_C(1) << r)) == 0) continue;
+        /* A peer that dies after contributing still contributed: this
+         * round's average stands. It is simply not in the next one, which
+         * is what out_late_loss_mask tells the caller. */
+        if (!elastic_write_all(s->peer_conns[r], reply, sizeof(reply)) ||
+            !elastic_write_all(s->peer_conns[r], dense_out, dense_bytes)) {
+            *out_late_loss_mask |= (UINT64_C(1) << r);
+        }
+    }
+
+    *inout_member_mask = surviving_mask;
+    *out_weight_total = weight_total;
+    return 0;
+}
+
 #else  /* !TC_GLOO_AVAILABLE */
 
 struct GlooState {};
@@ -1556,6 +1916,10 @@ extern "C" TC_GLOO_HIDDEN int  tc_gloo_broadcast_f32(GlooState*, int, int, int, 
 extern "C" TC_GLOO_HIDDEN int  tc_gloo_broadcast_any_root(GlooState*, int, int, int, void*, size_t) { return -1; }
 extern "C" TC_GLOO_HIDDEN int  tc_gloo_allgather(GlooState*, int, int, void*, size_t) { return -1; }
 extern "C" TC_GLOO_HIDDEN int  tc_gloo_sparse_allreduce(GlooState*, int, int, const void*, size_t, float*, size_t) { return -1; }
+extern "C" TC_GLOO_HIDDEN int  tc_gloo_diloco_elastic_step(
+    GlooState*, int, int, uint64_t, uint32_t, uint64_t, int, const void*,
+    size_t, float*, size_t, uint32_t, uint64_t*, uint64_t*, uint64_t*,
+    uint64_t*) { return -1; }
 extern "C" TC_GLOO_HIDDEN int  tc_gloo_barrier(GlooState*, int, int) { return -1; }
 
 #endif

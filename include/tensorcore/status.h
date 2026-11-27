@@ -21,6 +21,12 @@ typedef enum {
     TC_ERR_ABI_MISMATCH         = -12,
     TC_ERR_BUSY                 = -13,
     TC_ERR_AUTH                 = -14,
+    /* A dropout-tolerant DiLoCo round had fewer surviving ranks than the
+     * quorum floor, so it refused to move the weights. */
+    TC_ERR_QUORUM               = -15,
+    /* This rank lost its place in the group mid-round. Its in-flight inner
+     * work is discarded; it may rejoin only at a checkpoint boundary. */
+    TC_ERR_MEMBERSHIP_LOST      = -16,
     TC_ERR_INTERNAL             = -99,
 } tc_status_t;
 

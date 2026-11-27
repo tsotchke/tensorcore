@@ -70,6 +70,23 @@ extern "C" TC_DILOCO_INTERNAL_SYMBOL int tc_gloo_sparse_allreduce(GlooState* s, 
                                                                     const void* payload_in, size_t payload_in_bytes,
                                                                     float* dense_out, size_t n_total);
 
+/* Elastic star reduction rooted at the anchor, used only when
+ * tolerate_dropouts is set. Returns 0 for a delivered weighted sum, 1 when
+ * membership shrank and the round must be recomputed against the survivors,
+ * 2 when the survivors are below the quorum floor, -1 on a local or
+ * protocol error, and -2 when this rank lost the group. See the long
+ * comment above the definition in gloo_tcp.cpp. */
+extern "C" TC_DILOCO_INTERNAL_SYMBOL int tc_gloo_diloco_elastic_step(
+    GlooState* s, int world_size, int rank,
+    uint64_t round_id, uint32_t seq, uint64_t weight, int sparse,
+    const void* payload_in, size_t payload_bytes,
+    float* dense_out, size_t n_total,
+    uint32_t quorum,
+    uint64_t* inout_member_mask,
+    uint64_t* inout_topology_epoch,
+    uint64_t* out_weight_total,
+    uint64_t* out_late_loss_mask);
+
 /* Sparse pack primitives from lib/distributed/sparse_compress.cpp. */
 extern "C" TC_DILOCO_INTERNAL_SYMBOL size_t tc_diloco_sparse_pack(float* delta_fp32, size_t n,
                                                                    float keep_fraction,
@@ -217,6 +234,24 @@ struct tc_diloco_ctx {
     uint64_t                   topology_epoch = 0;
     uint64_t                   membership_epoch = 0;
 
+    /* Dropout tolerance. member_mask is the membership the next round starts
+     * from; every re-form clears the lost peers' bits and increments
+     * topology_epoch. The round_* fields are the record of the last round,
+     * written by the worker under outer_mutex and serialized in state v3. */
+    uint64_t                   member_mask = 0;
+    uint64_t                   pending_weight = 0;
+    uint64_t                   round_id_record = 0;
+    uint64_t                   round_arrived_mask = 0;
+    uint64_t                   round_dropped_mask = 0;
+    uint64_t                   round_topology_epoch = 0;
+    uint64_t                   round_weight_total = 0;
+    uint32_t                   round_world_size = 0;
+    uint32_t                   round_arrived_ranks = 0;
+    uint32_t                   round_dropped_ranks = 0;
+    uint32_t                   round_quorum = 0;
+    uint32_t                   round_outcome = (uint32_t)TC_DILOCO_ROUND_COMPLETE;
+    uint32_t                   round_membership_lost = 0;
+
     ~tc_diloco_ctx() {
         if (outer_thread.joinable()) outer_thread.join();
     }
@@ -232,8 +267,13 @@ namespace {
  * v1 and a v2 blob written from the same state have identical payload bytes. */
 constexpr uint8_t kStateMagicV1[8] = {'T', 'C', 'D', 'L', 'S', 'T', 'A', '1'};
 constexpr uint8_t kStateMagicV2[8] = {'T', 'C', 'D', 'L', 'S', 'T', 'A', '2'};
+constexpr uint8_t kStateMagicV3[8] = {'T', 'C', 'D', 'L', 'S', 'T', 'A', '3'};
 constexpr uint32_t kStateHeaderSizeV1 = TC_DILOCO_STATE_V1_HEADER_SIZE;
 constexpr uint32_t kStateHeaderSizeV2 = TC_DILOCO_STATE_V2_HEADER_SIZE;
+constexpr uint32_t kStateHeaderSizeV3 = TC_DILOCO_STATE_V3_HEADER_SIZE;
+/* v3 appends this many bytes of round-membership record to the shared
+ * payload: seven u32 plus one reserved u32, then five u64. */
+constexpr size_t kStateV3MembershipBytes = 8 * 4 + 5 * 8;
 constexpr size_t kStateDigestBytes = TC_DILOCO_STATE_V2_DIGEST_BYTES;
 constexpr size_t kStateTotalSizeOffset = 16;       /* both versions */
 constexpr size_t kStateV1ChecksumOffset = 24;
@@ -263,12 +303,19 @@ static_assert(sizeof(kStateMagicV1) == sizeof(kStateMagicV2),
 
 bool state_version_supported(uint32_t version) {
     return version == TC_DILOCO_STATE_ABI_VERSION_1 ||
-           version == TC_DILOCO_STATE_ABI_VERSION_2;
+           version == TC_DILOCO_STATE_ABI_VERSION_2 ||
+           version == TC_DILOCO_STATE_ABI_VERSION_3;
+}
+
+/* v2 and v3 share the wider header; only the payload tail differs. */
+bool state_version_has_digest(uint32_t version) {
+    return version == TC_DILOCO_STATE_ABI_VERSION_2 ||
+           version == TC_DILOCO_STATE_ABI_VERSION_3;
 }
 
 uint32_t state_header_size(uint32_t version) {
-    return version == TC_DILOCO_STATE_ABI_VERSION_2 ? kStateHeaderSizeV2
-                                                    : kStateHeaderSizeV1;
+    return state_version_has_digest(version) ? kStateHeaderSizeV2
+                                             : kStateHeaderSizeV1;
 }
 
 /* SHA-256 over the serialized payload. This is an integrity check on a
@@ -585,6 +632,21 @@ struct SerializedState {
     uint64_t pending_seconds = 0;
     uint64_t pending_bytes = 0;
     std::vector<SerializedParameter> params;
+
+    /* v3 only; zero for v1/v2 blobs. */
+    uint32_t abi_version = 0;
+    uint32_t quorum_floor = 0;
+    uint32_t round_outcome = 0;
+    uint32_t round_world_size = 0;
+    uint32_t round_arrived_ranks = 0;
+    uint32_t round_dropped_ranks = 0;
+    uint32_t round_quorum = 0;
+    uint32_t round_membership_lost = 0;
+    uint64_t round_id_record = 0;
+    uint64_t round_arrived_mask = 0;
+    uint64_t round_dropped_mask = 0;
+    uint64_t round_topology_epoch = 0;
+    uint64_t round_weight_total = 0;
 };
 
 bool valid_optimizer_state_size(const Parameter& p) {
@@ -619,6 +681,7 @@ bool add_checkpoint_vector_size(size_t& total,
 }
 
 tc_status_t state_payload_size_locked(const tc_diloco_ctx* d,
+                                      uint32_t version,
                                       size_t& out_size) {
     if (d->outer_state == TC_DILOCO_ASYNC_RUNNING) return TC_ERR_BUSY;
     if (d->inner_steps_since_outer < 0) return TC_ERR_INTERNAL;
@@ -649,8 +712,13 @@ tc_status_t state_payload_size_locked(const tc_diloco_ctx* d,
         return TC_ERR_INTERNAL;
     }
 
-    /* Fixed config/identity/counter/state prefix, header excluded. */
+    /* Fixed config/identity/counter/state prefix, header excluded. v3
+     * appends the round-membership record after the parameters. */
     size_t size = kStatePayloadPrefixSize;
+    if (version == TC_DILOCO_STATE_ABI_VERSION_3 &&
+        !add_checkpoint_size(size, kStateV3MembershipBytes)) {
+        return TC_ERR_INTERNAL;
+    }
     static const std::vector<float> empty;
     for (size_t i = 0; i < d->params.size(); ++i) {
         const Parameter& p = d->params[i];
@@ -686,12 +754,20 @@ tc_status_t state_payload_size_locked(const tc_diloco_ctx* d,
 }
 
 /* Total blob size for a requested wire version. */
+/* A dropout-tolerant context owns a round-membership record that only v3 can
+ * carry. Refuse the older versions instead of writing a checkpoint that
+ * silently loses which ranks the last outer step actually averaged. */
+bool state_version_can_express(const tc_diloco_ctx* d, uint32_t version) {
+    return version == TC_DILOCO_STATE_ABI_VERSION_3 || !d->cfg.tolerate_dropouts;
+}
+
 tc_status_t state_blob_size_locked(const tc_diloco_ctx* d,
                                    uint32_t version,
                                    size_t& out_size) {
     if (!state_version_supported(version)) return TC_ERR_ABI_MISMATCH;
+    if (!state_version_can_express(d, version)) return TC_ERR_ABI_MISMATCH;
     size_t payload_size = 0;
-    const tc_status_t status = state_payload_size_locked(d, payload_size);
+    const tc_status_t status = state_payload_size_locked(d, version, payload_size);
     if (status != TC_OK) return status;
     const size_t header_size = state_header_size(version);
     if (payload_size > std::numeric_limits<size_t>::max() - header_size) {
@@ -707,8 +783,10 @@ tc_status_t write_state_blob_locked(const tc_diloco_ctx* d,
                                     size_t out_size,
                                     size_t& out_written) {
     if (!state_version_supported(version)) return TC_ERR_ABI_MISMATCH;
+    if (!state_version_can_express(d, version)) return TC_ERR_ABI_MISMATCH;
     size_t payload_size = 0;
-    const tc_status_t size_status = state_payload_size_locked(d, payload_size);
+    const tc_status_t size_status =
+        state_payload_size_locked(d, version, payload_size);
     if (size_status != TC_OK) return size_status;
     const size_t header_size = state_header_size(version);
     if (payload_size > std::numeric_limits<size_t>::max() - header_size) {
@@ -718,11 +796,12 @@ tc_status_t write_state_blob_locked(const tc_diloco_ctx* d,
     if (!out_data || out_size < required_size) return TC_ERR_INVALID_ARG;
 
     StateWriter writer(out_data, out_size);
-    if (version == TC_DILOCO_STATE_ABI_VERSION_2) {
+    if (state_version_has_digest(version)) {
         static const uint8_t zero_digest[kStateDigestBytes] = {0};
-        writer.raw(kStateMagicV2, sizeof(kStateMagicV2));
-        writer.u32(TC_DILOCO_STATE_ABI_VERSION_2);
-        writer.u32(kStateHeaderSizeV2);
+        const bool v3 = version == TC_DILOCO_STATE_ABI_VERSION_3;
+        writer.raw(v3 ? kStateMagicV3 : kStateMagicV2, sizeof(kStateMagicV2));
+        writer.u32(version);
+        writer.u32(v3 ? kStateHeaderSizeV3 : kStateHeaderSizeV2);
         writer.u64(0); /* total size, patched below */
         writer.u64((uint64_t)payload_size);
         writer.raw(zero_digest, sizeof(zero_digest)); /* patched below */
@@ -785,10 +864,26 @@ tc_status_t write_state_blob_locked(const tc_diloco_ctx* d,
         }
     }
 
+    if (version == TC_DILOCO_STATE_ABI_VERSION_3) {
+        writer.u32((uint32_t)(d->cfg.quorum_floor > 0 ? d->cfg.quorum_floor : 0));
+        writer.u32(d->round_outcome);
+        writer.u32(d->round_world_size);
+        writer.u32(d->round_arrived_ranks);
+        writer.u32(d->round_dropped_ranks);
+        writer.u32(d->round_quorum);
+        writer.u32(d->round_membership_lost);
+        writer.u32(0u); /* reserved */
+        writer.u64(d->round_id_record);
+        writer.u64(d->round_arrived_mask);
+        writer.u64(d->round_dropped_mask);
+        writer.u64(d->round_topology_epoch);
+        writer.u64(d->round_weight_total);
+    }
+
     if (!writer.ok() || writer.size() != required_size) return TC_ERR_INTERNAL;
     uint8_t* bytes = static_cast<uint8_t*>(out_data);
     store_u64_le(bytes, kStateTotalSizeOffset, (uint64_t)required_size);
-    if (version == TC_DILOCO_STATE_ABI_VERSION_2) {
+    if (state_version_has_digest(version)) {
         state_payload_digest(bytes + header_size, payload_size,
                              bytes + kStateV2DigestOffset);
     } else {
@@ -813,7 +908,9 @@ tc_status_t read_state_blob(const void* data, size_t data_size,
     const uint8_t* bytes = static_cast<const uint8_t*>(data);
 
     uint32_t blob_version = 0;
-    if (std::memcmp(bytes, kStateMagicV2, sizeof(kStateMagicV2)) == 0) {
+    if (std::memcmp(bytes, kStateMagicV3, sizeof(kStateMagicV3)) == 0) {
+        blob_version = TC_DILOCO_STATE_ABI_VERSION_3;
+    } else if (std::memcmp(bytes, kStateMagicV2, sizeof(kStateMagicV2)) == 0) {
         blob_version = TC_DILOCO_STATE_ABI_VERSION_2;
     } else if (std::memcmp(bytes, kStateMagicV1, sizeof(kStateMagicV1)) == 0) {
         blob_version = TC_DILOCO_STATE_ABI_VERSION_1;
@@ -839,7 +936,7 @@ tc_status_t read_state_blob(const void* data, size_t data_size,
         return TC_ERR_INVALID_ARG;
     }
 
-    if (blob_version == TC_DILOCO_STATE_ABI_VERSION_2) {
+    if (state_version_has_digest(blob_version)) {
         uint64_t declared_payload_size = 0;
         uint8_t declared_digest[kStateDigestBytes]{};
         uint8_t actual_digest[kStateDigestBytes]{};
@@ -861,6 +958,7 @@ tc_status_t read_state_blob(const void* data, size_t data_size,
         }
     }
     out_abi_version = blob_version;
+    state.abi_version = blob_version;
 
     uint64_t param_count = 0;
     if (!reader.u32(state.inner_steps) ||
@@ -909,6 +1007,24 @@ tc_status_t read_state_blob(const void* data, size_t data_size,
             return TC_ERR_INVALID_ARG;
         }
     }
+    if (blob_version == TC_DILOCO_STATE_ABI_VERSION_3) {
+        uint32_t reserved0 = 0;
+        if (!reader.u32(state.quorum_floor) ||
+            !reader.u32(state.round_outcome) ||
+            !reader.u32(state.round_world_size) ||
+            !reader.u32(state.round_arrived_ranks) ||
+            !reader.u32(state.round_dropped_ranks) ||
+            !reader.u32(state.round_quorum) ||
+            !reader.u32(state.round_membership_lost) ||
+            !reader.u32(reserved0) || reserved0 != 0 ||
+            !reader.u64(state.round_id_record) ||
+            !reader.u64(state.round_arrived_mask) ||
+            !reader.u64(state.round_dropped_mask) ||
+            !reader.u64(state.round_topology_epoch) ||
+            !reader.u64(state.round_weight_total)) {
+            return TC_ERR_INVALID_ARG;
+        }
+    }
     return reader.at_end() ? TC_OK : TC_ERR_INVALID_ARG;
 }
 
@@ -921,7 +1037,10 @@ bool state_config_matches(const tc_diloco_ctx* d, const SerializedState& s) {
            s.outer_optimizer == (uint32_t)d->cfg.outer_optimizer &&
            s.compress == (uint32_t)d->cfg.compress &&
            s.async_overlap == (d->cfg.async_overlap ? 1u : 0u) &&
-           s.tolerate_dropouts == (d->cfg.tolerate_dropouts ? 1u : 0u);
+           s.tolerate_dropouts == (d->cfg.tolerate_dropouts ? 1u : 0u) &&
+           (s.abi_version != TC_DILOCO_STATE_ABI_VERSION_3 ||
+            s.quorum_floor ==
+                (uint32_t)(d->cfg.quorum_floor > 0 ? d->cfg.quorum_floor : 0));
 }
 
 bool serialized_vector_size_valid(const std::vector<float>& values,
@@ -1199,10 +1318,23 @@ extern "C" tc_status_t tc_diloco_init(tc_dist_ctx* dist_ctx,
         outer_optimizer != TC_DILOCO_OUTER_ADAM) {
         return TC_ERR_INVALID_ARG;
     }
+    if (cfg->quorum_floor < 0) return TC_ERR_INVALID_ARG;
     if (cfg->tolerate_dropouts) {
-        /* Elastic membership and checkpoint-backed rank recovery are not yet
-         * implemented. Fail closed instead of silently weakening the flag. */
-        return TC_ERR_INVALID_ARG;
+        /* Tolerance is a property of the async path over a Gloo star: the
+         * anchor has to be able to re-form the group and recompute the
+         * round, and only the snapshot worker can do that without touching
+         * the caller's live parameters. Membership is a 64-bit mask, so the
+         * world has to fit in one. Fail closed on anything else rather than
+         * silently weakening the flag. */
+        const int world = dist_ctx ? tc_dist_world_size(dist_ctx) : 1;
+        if (!cfg->async_overlap || world < 1 ||
+            world > TC_DILOCO_MAX_TOLERANT_RANKS ||
+            cfg->quorum_floor > world) {
+            return TC_ERR_INVALID_ARG;
+        }
+        if (world > 1 && (!dist_ctx || tc_dist_get_gloo_state(dist_ctx) == nullptr)) {
+            return TC_ERR_UNSUPPORTED_FAMILY;
+        }
     }
     if (compress != TC_DILOCO_COMPRESS_NONE &&
         compress != TC_DILOCO_COMPRESS_FP16 &&
@@ -1217,6 +1349,13 @@ extern "C" tc_status_t tc_diloco_init(tc_dist_ctx* dist_ctx,
     if (!d) return TC_ERR_ALLOC;
     d->dist = dist_ctx;
     d->cfg = *cfg;
+    {
+        const int world = dist_ctx ? tc_dist_world_size(dist_ctx) : 1;
+        d->member_mask = (world >= 64)
+                             ? ~UINT64_C(0)
+                             : ((UINT64_C(1) << world) - UINT64_C(1));
+        d->round_world_size = (uint32_t)world;
+    }
     *out = d;
     return TC_OK;
 }
@@ -1308,6 +1447,50 @@ struct OuterMetrics {
     double seconds = 0.0;
     double bytes = 0.0;
 };
+
+/* What one dropout-tolerant round decided, published into the context under
+ * outer_mutex when the worker finishes. */
+struct RoundOutcome {
+    uint64_t arrived_mask = 0;
+    uint64_t dropped_mask = 0;
+    uint64_t next_member_mask = 0;
+    uint64_t topology_epoch = 0;
+    uint64_t weight_total = 0;
+    uint32_t world_size = 0;
+    uint32_t arrived_ranks = 0;
+    uint32_t dropped_ranks = 0;
+    uint32_t quorum = 0;
+    uint32_t outcome = (uint32_t)TC_DILOCO_ROUND_COMPLETE;
+    uint32_t membership_lost = 0;
+};
+
+/* The quorum floor actually in force: the configured value, or the anchor
+ * plus one, never more than the world and never less than the anchor
+ * alone. */
+uint32_t effective_quorum(const tc_diloco_config& cfg, int world) {
+    const int world_size = world > 0 ? world : 1;
+    int floor_value = cfg.quorum_floor > 0 ? cfg.quorum_floor
+                                           : TC_DILOCO_QUORUM_FLOOR_DEFAULT;
+    if (floor_value > world_size) floor_value = world_size;
+    if (floor_value < 1) floor_value = 1;
+    return (uint32_t)floor_value;
+}
+
+uint64_t full_member_mask(int world) {
+    return (world >= 64) ? ~UINT64_C(0)
+                         : ((UINT64_C(1) << world) - UINT64_C(1));
+}
+
+unsigned mask_popcount(uint64_t mask) {
+    unsigned count = 0;
+    while (mask) { mask &= mask - 1; ++count; }
+    return count;
+}
+
+bool compress_is_sparse(tc_diloco_compress_t compress) {
+    return compress == TC_DILOCO_COMPRESS_TOPK_1PCT ||
+           compress == TC_DILOCO_COMPRESS_TOPK_01PCT;
+}
 
 tc_status_t capture_snapshots(
     const std::vector<Parameter>& params,
@@ -1460,6 +1643,178 @@ tc_status_t compute_outer_round(
     return TC_OK;
 }
 
+/* One dropout-tolerant outer round.
+ *
+ * Membership is fixed for the duration of an attempt. When a rank is lost,
+ * the anchor re-forms without it under a new topology epoch and the whole
+ * attempt is recomputed from parameter zero against the reduced cohort --
+ * so every parameter in a committed round was averaged over exactly the
+ * same set of ranks, and whatever the lost rank contributed before it went
+ * is discarded with the attempt that saw it. Snapshots are immutable and
+ * every attempt starts from a fresh copy of the launch-time parameters, so
+ * top-k error feedback is not double-counted across attempts.
+ *
+ * The average is inner-step weighted:
+ *
+ *     Dbar = ( sum over arrived i of k_i * Dtheta_i ) / ( sum over arrived i of k_i )
+ *
+ * with k_i the inner-step count rank i ran for this round. Equal counts
+ * reduce it to the plain average, so a full-membership round is byte for
+ * byte what it always was.
+ */
+tc_status_t compute_outer_round_elastic(
+    tc_dist_ctx* dist,
+    const tc_diloco_config& cfg,
+    const std::vector<Parameter>& base_params,
+    const std::vector<std::vector<float>>& snapshots,
+    uint64_t round_id,
+    uint64_t weight,
+    uint64_t member_mask,
+    uint64_t topology_epoch,
+    std::vector<Parameter>& out_params,
+    OuterMetrics& metrics,
+    RoundOutcome& outcome) {
+    using clock = std::chrono::steady_clock;
+    const auto t0 = clock::now();
+
+    if (snapshots.size() != base_params.size()) return TC_ERR_INVALID_ARG;
+    const int world = dist ? tc_dist_world_size(dist) : 1;
+    const int rank = dist ? tc_dist_rank(dist) : 0;
+    if (world < 1 || world > TC_DILOCO_MAX_TOLERANT_RANKS) {
+        return TC_ERR_INVALID_ARG;
+    }
+    GlooState* gloo = dist ? tc_dist_get_gloo_state(dist) : nullptr;
+    if (!gloo) return TC_ERR_UNSUPPORTED_FAMILY;
+
+    const uint64_t everyone = full_member_mask(world);
+    const uint32_t quorum = effective_quorum(cfg, world);
+    uint64_t mask = (member_mask ? member_mask : everyone) & everyone;
+    uint64_t epoch = topology_epoch;
+    uint64_t late_loss = 0;
+    size_t bytes_sent = 0;
+
+    outcome.world_size = (uint32_t)world;
+    outcome.quorum = quorum;
+    outcome.topology_epoch = epoch;
+
+    /* The anchor is the reduction root and can never drop itself. */
+    if (rank == 0 && (mask & UINT64_C(1)) == 0) return TC_ERR_INTERNAL;
+
+    const bool sparse = compress_is_sparse(cfg.compress);
+    const float keep = (cfg.compress == TC_DILOCO_COMPRESS_TOPK_1PCT)
+                           ? 0.01f : 0.001f;
+
+    auto record_failure = [&](uint32_t why, uint32_t lost) {
+        outcome.arrived_mask = (why == (uint32_t)TC_DILOCO_ROUND_MEMBERSHIP_LOST)
+                                   ? UINT64_C(0) : mask;
+        outcome.dropped_mask = everyone & ~outcome.arrived_mask;
+        outcome.arrived_ranks = mask_popcount(outcome.arrived_mask);
+        outcome.dropped_ranks = mask_popcount(outcome.dropped_mask);
+        outcome.next_member_mask = mask;
+        outcome.topology_epoch = epoch;
+        outcome.outcome = why;
+        outcome.membership_lost = lost;
+        metrics.seconds = std::chrono::duration<double>(clock::now() - t0).count();
+        metrics.bytes = (double)bytes_sent;
+    };
+
+    /* Each re-form removes at least one rank, so the attempt count is
+     * bounded by the world size. */
+    for (int attempt = 0; attempt <= world; ++attempt) {
+        const uint64_t attempt_mask = mask;
+        std::vector<Parameter> params = base_params;
+        uint64_t weight_total = 0;
+        bool restart = false;
+
+        for (size_t index = 0; index < params.size(); ++index) {
+            Parameter& p = params[index];
+            const std::vector<float>& theta_now = snapshots[index];
+            if (theta_now.size() != p.num_elements) return TC_ERR_INVALID_ARG;
+
+            std::vector<float> delta;
+            switch (cfg.compress) {
+            case TC_DILOCO_COMPRESS_NONE:
+            case TC_DILOCO_COMPRESS_FP16:
+                compute_delta(p, theta_now, delta);
+                break;
+            case TC_DILOCO_COMPRESS_TOPK_1PCT:
+            case TC_DILOCO_COMPRESS_TOPK_01PCT:
+                compute_delta_topk(p, theta_now, delta, keep);
+                break;
+            default:
+                return TC_ERR_UNSUPPORTED_DTYPE;
+            }
+
+            std::vector<uint8_t> packed;
+            const void* payload = delta.data();
+            size_t payload_bytes = p.num_elements * sizeof(float);
+            if (sparse) {
+                const size_t capacity =
+                    tc_diloco_sparse_packed_size(p.num_elements, keep);
+                packed.resize(capacity);
+                const size_t written = tc_diloco_sparse_pack(
+                    delta.data(), p.num_elements, keep, packed.data(), capacity);
+                if (written == 0) return TC_ERR_INTERNAL;
+                payload = packed.data();
+                payload_bytes = written;
+            }
+
+            std::vector<float> merged(p.num_elements, 0.0f);
+            uint64_t step_weight_total = 0;
+            uint64_t step_late_loss = 0;
+            const int rc = tc_gloo_diloco_elastic_step(
+                gloo, world, rank, round_id, (uint32_t)index, weight,
+                sparse ? 1 : 0, payload, payload_bytes,
+                merged.data(), p.num_elements, quorum,
+                &mask, &epoch, &step_weight_total, &step_late_loss);
+            late_loss |= step_late_loss;
+            bytes_sent += payload_bytes;
+
+            if (rc == 1) { restart = true; break; }
+            if (rc == 2) {
+                record_failure((uint32_t)TC_DILOCO_ROUND_QUORUM_LOST, 0);
+                return TC_ERR_QUORUM;
+            }
+            if (rc == -2) {
+                record_failure((uint32_t)TC_DILOCO_ROUND_MEMBERSHIP_LOST, 1);
+                return TC_ERR_MEMBERSHIP_LOST;
+            }
+            if (rc != 0 || step_weight_total == 0) return TC_ERR_INTERNAL;
+
+            const float inverse = 1.0f / (float)step_weight_total;
+            for (size_t i = 0; i < p.num_elements; ++i) {
+                delta[i] = merged[i] * inverse;
+            }
+            weight_total = step_weight_total;
+            apply_outer_optimizer(p, delta, cfg);
+        }
+
+        if (restart) continue;
+
+        outcome.arrived_mask = attempt_mask;
+        outcome.dropped_mask = everyone & ~attempt_mask;
+        outcome.arrived_ranks = mask_popcount(attempt_mask);
+        outcome.dropped_ranks = mask_popcount(outcome.dropped_mask);
+        /* A rank that died after contributing still contributed, so it is
+         * in this round's arrived set and out of the next round's. */
+        outcome.next_member_mask = attempt_mask & ~late_loss;
+        outcome.topology_epoch = epoch;
+        outcome.weight_total = weight_total;
+        outcome.outcome = (outcome.dropped_ranks == 0)
+                              ? (uint32_t)TC_DILOCO_ROUND_COMPLETE
+                              : (uint32_t)TC_DILOCO_ROUND_TOLERATED_DROP;
+        outcome.membership_lost = 0;
+        out_params = std::move(params);
+        metrics.seconds = std::chrono::duration<double>(clock::now() - t0).count();
+        metrics.bytes = (double)bytes_sent;
+        return TC_OK;
+    }
+
+    /* More re-forms than there are ranks means something other than rank
+     * loss is wrong; do not keep the group spinning. */
+    return TC_ERR_INTERNAL;
+}
+
 /* Apply private round state on the caller thread. For async commit, preserve
  * inner-loop work performed after the snapshot:
  *
@@ -1532,6 +1887,9 @@ extern "C" tc_status_t tc_diloco_apply_outer(tc_diloco_ctx* d) {
     if (!d) return TC_ERR_INVALID_ARG;
 
     if (!d->cfg.async_overlap) {
+        /* tc_diloco_init already refuses this combination; keep the
+         * synchronous path honest if that ever changes. */
+        if (d->cfg.tolerate_dropouts) return TC_ERR_INVALID_ARG;
         std::vector<std::vector<float>> snapshots;
         tc_status_t status = capture_snapshots(d->params, snapshots);
         if (status != TC_OK) return status;
@@ -1573,14 +1931,42 @@ extern "C" tc_status_t tc_diloco_apply_outer(tc_diloco_ctx* d) {
         d->outer_status = TC_OK;
         d->outer_state = TC_DILOCO_ASYNC_RUNNING;
 
+        const int world = d->dist ? tc_dist_world_size(d->dist) : 1;
+        /* A single rank has nobody to lose; the plain round is exact where
+         * the elastic one would round a top-k payload through fp16 for no
+         * reason. */
+        const bool elastic = d->cfg.tolerate_dropouts && world > 1;
+        /* This rank's weight in the average is the inner work it actually
+         * did for this round. A caller that applies an outer step without
+         * any inner step still counts as one. */
+        const uint64_t weight =
+            (uint64_t)(d->inner_steps_since_outer > 0 ? d->inner_steps_since_outer
+                                                      : 1);
+        d->pending_weight = weight;
+        const uint64_t member_mask = d->member_mask;
+        const uint64_t topology_epoch = d->topology_epoch;
+
         d->outer_thread = std::thread(
-            [d, round_id, round_params = std::move(round_params),
+            [d, round_id, elastic, weight, member_mask, topology_epoch,
+             round_params = std::move(round_params),
              snapshots = std::move(snapshots)]() mutable {
                 OuterMetrics metrics;
+                RoundOutcome outcome;
                 tc_status_t worker_status = TC_OK;
                 try {
-                    worker_status = compute_outer_round(
-                        d->dist, d->cfg, round_params, snapshots, metrics);
+                    if (elastic) {
+                        std::vector<Parameter> committed;
+                        worker_status = compute_outer_round_elastic(
+                            d->dist, d->cfg, round_params, snapshots, round_id,
+                            weight, member_mask, topology_epoch, committed,
+                            metrics, outcome);
+                        if (worker_status == TC_OK) {
+                            round_params = std::move(committed);
+                        }
+                    } else {
+                        worker_status = compute_outer_round(
+                            d->dist, d->cfg, round_params, snapshots, metrics);
+                    }
                 } catch (const std::bad_alloc&) {
                     worker_status = TC_ERR_ALLOC;
                 } catch (...) {
@@ -1590,6 +1976,26 @@ extern "C" tc_status_t tc_diloco_apply_outer(tc_diloco_ctx* d) {
                     std::lock_guard<std::mutex> worker_lk(d->outer_mutex);
                     d->outer_status = worker_status;
                     d->active_round_id = round_id;
+                    if (elastic) {
+                        /* Publish what the round decided whether it
+                         * committed or not: a refusal is exactly the case
+                         * where the caller needs to read the reason. */
+                        d->round_id_record = round_id;
+                        d->round_arrived_mask = outcome.arrived_mask;
+                        d->round_dropped_mask = outcome.dropped_mask;
+                        d->round_topology_epoch = outcome.topology_epoch;
+                        d->round_weight_total = outcome.weight_total;
+                        d->round_world_size = outcome.world_size;
+                        d->round_arrived_ranks = outcome.arrived_ranks;
+                        d->round_dropped_ranks = outcome.dropped_ranks;
+                        d->round_quorum = outcome.quorum;
+                        d->round_outcome = outcome.outcome;
+                        d->round_membership_lost = outcome.membership_lost;
+                        d->topology_epoch = outcome.topology_epoch;
+                        if (outcome.next_member_mask != 0) {
+                            d->member_mask = outcome.next_member_mask;
+                        }
+                    }
                     if (worker_status == TC_OK) {
                         d->pending_params = std::move(round_params);
                         d->pending_snapshots = std::move(snapshots);
@@ -1811,12 +2217,73 @@ extern "C" tc_status_t tc_diloco_state_deserialize(
         d->outer_status = (tc_status_t)(int32_t)saved.outer_status;
         d->pending_seconds = bits_double(saved.pending_seconds);
         d->pending_bytes = bits_double(saved.pending_bytes);
+        if (saved.abi_version == TC_DILOCO_STATE_ABI_VERSION_3) {
+            d->round_outcome = saved.round_outcome;
+            d->round_world_size = saved.round_world_size;
+            d->round_arrived_ranks = saved.round_arrived_ranks;
+            d->round_dropped_ranks = saved.round_dropped_ranks;
+            d->round_quorum = saved.round_quorum;
+            d->round_membership_lost = saved.round_membership_lost;
+            d->round_id_record = saved.round_id_record;
+            d->round_arrived_mask = saved.round_arrived_mask;
+            d->round_dropped_mask = saved.round_dropped_mask;
+            d->round_topology_epoch = saved.round_topology_epoch;
+            d->round_weight_total = saved.round_weight_total;
+            /* Membership resumes from what the checkpoint says survived, so a
+             * restored anchor does not go looking for a rank it already
+             * dropped. A zero mask (pre-dropout checkpoint) means "everyone". */
+            if (d->cfg.tolerate_dropouts && saved.round_arrived_mask != 0) {
+                d->member_mask = saved.round_arrived_mask;
+            }
+        }
         return TC_OK;
     } catch (const std::bad_alloc&) {
         return TC_ERR_ALLOC;
     } catch (...) {
         return TC_ERR_INTERNAL;
     }
+}
+
+extern "C" tc_status_t tc_diloco_round_membership_get(
+    const tc_diloco_ctx* d,
+    tc_diloco_round_membership* out,
+    size_t out_size) {
+    if (!d || !out) return TC_ERR_INVALID_ARG;
+    if (out_size < TC_DILOCO_ROUND_MEMBERSHIP_V1_MIN_SIZE) {
+        return TC_ERR_INVALID_ARG;
+    }
+
+    tc_diloco_round_membership record{};
+    record.struct_size = (uint32_t)sizeof(record);
+    record.abi_version = TC_DILOCO_ROUND_MEMBERSHIP_ABI_VERSION_CURRENT;
+    {
+        std::lock_guard<std::mutex> lk(d->outer_mutex);
+        const int world = d->dist ? tc_dist_world_size(d->dist) : 1;
+        record.round_id = d->round_id_record;
+        record.arrived_mask = d->round_arrived_mask;
+        record.dropped_mask = d->round_dropped_mask;
+        record.world_size = d->round_world_size ? d->round_world_size
+                                                : (uint32_t)world;
+        record.arrived_ranks = d->round_arrived_ranks;
+        record.dropped_ranks = d->round_dropped_ranks;
+        record.quorum = d->round_quorum ? d->round_quorum
+                                        : effective_quorum(d->cfg, world);
+        record.topology_epoch = d->round_topology_epoch ? d->round_topology_epoch
+                                                        : d->topology_epoch;
+        record.inner_step_weight_total = d->round_weight_total;
+        record.outcome = d->round_outcome;
+        record.membership_lost = d->round_membership_lost;
+    }
+
+    const size_t copy_size = std::min(out_size, sizeof(record));
+    std::memcpy(out, &record, copy_size);
+    return TC_OK;
+}
+
+extern "C" bool tc_diloco_membership_lost(const tc_diloco_ctx* d) {
+    if (!d) return false;
+    std::lock_guard<std::mutex> lk(d->outer_mutex);
+    return d->round_membership_lost != 0;
 }
 
 extern "C" tc_status_t tc_diloco_capability_query(
@@ -1882,7 +2349,7 @@ extern "C" tc_status_t tc_diloco_capability_query(
     capabilities.state_header_size =
         state_header_size(TC_DILOCO_STATE_ABI_VERSION_CURRENT);
     capabilities.state_payload_digest_bytes =
-        TC_DILOCO_STATE_ABI_VERSION_CURRENT == TC_DILOCO_STATE_ABI_VERSION_2
+        state_version_has_digest(TC_DILOCO_STATE_ABI_VERSION_CURRENT)
             ? (uint32_t)kStateDigestBytes
             : 0u;
     capabilities.outer_optimizer_supported_mask = optimizers_supported;
@@ -1904,9 +2371,12 @@ extern "C" tc_status_t tc_diloco_capability_query(
         TC_DILOCO_STATE_FEATURE_ATOMIC_RESTORE;
     capabilities.async_overlap_supported = 1;
     capabilities.async_state_serializable = 1;
-    /* tc_diloco_init still rejects tolerate_dropouts; elastic membership and
-     * rank recovery are not implemented. */
-    capabilities.tolerate_dropouts_supported = 0;
+    /* Elastic membership is implemented for the async path over a Gloo
+     * star: the anchor re-forms without a lost peer under a new topology
+     * epoch and commits the inner-step-weighted average of what arrived,
+     * refusing below the quorum floor. A returning rank still rejoins only
+     * at a checkpoint boundary. */
+    capabilities.tolerate_dropouts_supported = 1;
 
     const size_t copy_size = std::min(out_size, sizeof(capabilities));
     std::memcpy(out, &capabilities, copy_size);
