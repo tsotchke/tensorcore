@@ -415,8 +415,8 @@ set(TC_COMMON_SOURCES
     lib/cuda/buffer.cpp
     lib/cuda/gemm.cpp
     lib/c_api/eshkol_bridge.c
-    lib/core/memory_tier_stub.cpp
-    lib/core/checkpoint_stub.cpp
+    lib/core/memory_tier.cpp
+    lib/core/checkpoint.cpp
     lib/ops/poincare_cpu.cpp
     lib/ops/lorentz_cpu.cpp
     lib/ops/sphere_cpu.cpp
