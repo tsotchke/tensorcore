@@ -119,7 +119,7 @@ extern "C" TC_CHECKPOINT_API tc_status_t tc_checkpoint_discard(tc_checkpoint_id 
      * tc_checkpoint_realize will re-allocate. Only this checkpoint's mutex is
      * held, so other checkpoints can still progress and callback dependency
      * chains do not deadlock on the global registry. */
-    tc_status_t s = tc_buffer_discard_storage(entry->buf);
+    tc_status_t s = tc_checkpoint_change_storage(entry->buf, false);
     if (s != TC_OK) return s;
 
     entry->resident = false;
@@ -138,9 +138,10 @@ extern "C" TC_CHECKPOINT_API tc_status_t tc_checkpoint_realize(tc_checkpoint_id 
 
     /* Re-allocate buffer storage BEFORE the callback so the user's
      * recompute_fn can write into a valid buffer. */
-    tc_status_t s = tc_buffer_reallocate_storage(entry->buf);
+    tc_status_t s = tc_checkpoint_change_storage(entry->buf, true);
     if (s != TC_OK) return s;
     s = entry->recompute_fn(entry->user_data);
+    tc_checkpoint_end_recompute(entry->buf);
     if (s != TC_OK) {
         /* Recompute failed — leave the buffer allocated but not marked
          * resident. Caller can retry realize or unregister. */

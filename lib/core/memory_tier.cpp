@@ -47,6 +47,8 @@ struct TierEntry {
     tc_memory_tier_t      tier = TC_TIER_L0_DEVICE;
     tc_tier_hint_t        hint = TC_TIER_HINT_HOT;
     bool                  tracked_in_l0 = false;
+    bool                  l0_backing_present = true;
+    bool                  recomputing = false;
     std::vector<uint8_t>  host_copy;
     std::FILE*            spill_file = nullptr;
     std::mutex            mutex;
@@ -194,6 +196,32 @@ TierEntryPtr lookup_entry(const tc_buffer* b) {
 
 }  // namespace
 
+extern "C" TC_INTERNAL_SYMBOL tc_status_t tc_checkpoint_change_storage(tc_buffer* buf, bool realize) {
+    auto entry = lookup_entry(buf);
+    if (!entry) return TC_ERR_INVALID_ARG;
+    std::lock_guard<std::mutex> lk(entry->mutex);
+    if (entry->tier != TC_TIER_L0_DEVICE || entry->recomputing) return TC_ERR_BUSY;
+    const tc_status_t status = realize ? tc_buffer_reallocate_storage(buf)
+                                       : tc_buffer_discard_storage(buf);
+    if (status != TC_OK) return status;
+    if (entry->tracked_in_l0 && entry->l0_backing_present != realize) {
+        auto& counter = tier_resident_counter(TC_TIER_L0_DEVICE);
+        if (realize) counter.fetch_add(entry->bytes, std::memory_order_relaxed);
+        else sub_saturating(counter, entry->bytes);
+    }
+    entry->l0_backing_present = realize;
+    entry->recomputing = realize;
+    return TC_OK;
+}
+
+extern "C" TC_INTERNAL_SYMBOL void tc_checkpoint_end_recompute(tc_buffer* buf) {
+    auto entry = lookup_entry(buf);
+    if (entry) {
+        std::lock_guard<std::mutex> lk(entry->mutex);
+        entry->recomputing = false;
+    }
+}
+
 extern "C" TC_INTERNAL_SYMBOL void tc_memory_tier_on_buffer_alloc(tc_buffer* b,
                                                                   size_t bytes) {
     if (!b || bytes == 0) return;
@@ -219,7 +247,7 @@ extern "C" TC_INTERNAL_SYMBOL void tc_memory_tier_on_buffer_free(tc_buffer* b) {
     }
     std::lock_guard<std::mutex> elk(entry->mutex);
     if (entry->tier == TC_TIER_L0_DEVICE) {
-        if (entry->tracked_in_l0) {
+        if (entry->tracked_in_l0 && entry->l0_backing_present) {
             sub_saturating(tier_resident_counter(TC_TIER_L0_DEVICE), entry->bytes);
         }
     } else if (entry->tier == TC_TIER_L1_HOST_RAM ||
@@ -270,6 +298,7 @@ extern "C" tc_status_t tc_buffer_demote_async(tc_buffer* b,
     TierEntryPtr entry = get_or_create_entry(b);
     std::lock_guard<std::mutex> lk(entry->mutex);
 
+    if (entry->recomputing || !entry->l0_backing_present) return TC_ERR_BUSY;
     if (entry->tier >= target_tier) return TC_OK;
 
     const size_t bytes = entry->bytes ? entry->bytes : tc_buffer_size(b);
@@ -362,6 +391,7 @@ extern "C" tc_status_t tc_buffer_promote_async(tc_buffer* b,
     }
     std::lock_guard<std::mutex> lk(entry->mutex);
 
+    if (entry->recomputing || !entry->l0_backing_present) return TC_ERR_BUSY;
     if (entry->tier <= target_tier) return TC_OK;
 
     const size_t bytes = entry->bytes;

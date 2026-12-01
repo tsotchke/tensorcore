@@ -147,7 +147,12 @@ kernel void tc_flash_attention_f16_d64(
     /* Outer loop over KV blocks                                    */
     /* ============================================================ */
     const uint Tc = (seq_kv + FA_BC - 1) / FA_BC;
-    for (uint jblk = 0; jblk < Tc; ++jblk) {
+    // A tile ending before row0 - window_size is masked for every query here.
+    uint first_block = 0;
+    if (g_use_window && row0 > window_size) {
+        first_block = (row0 - window_size) / FA_BC;
+    }
+    for (uint jblk = first_block; jblk < Tc; ++jblk) {
         const uint kv_col0 = jblk * FA_BC;
 
         /* Causal early-exit: every query in this row tile <= row0+Br-1; if
@@ -199,14 +204,15 @@ kernel void tc_flash_attention_f16_d64(
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         /* ----- scale + causal/window/alibi ----- */
-        if (g_causal || g_use_window || g_use_alibi || softmax_scale != 1.0f) {
+        if (g_causal || g_use_window || g_use_alibi || softmax_scale != 1.0f ||
+            seq_kv - kv_col0 < FA_BC) {
             for (uint idx = tid; idx < FA_BR * FA_BC; idx += FA_THREADS) {
                 const uint r = idx / FA_BC;
                 const uint c = idx % FA_BC;
                 float v = sS[r * FA_BC + c] * softmax_scale;
                 const uint gq = row0 + r;
                 const uint gk = kv_col0 + c;
-                if (g_causal && gk > gq) v = -INFINITY;
+                if (gk >= seq_kv || (g_causal && gk > gq)) v = -INFINITY;
                 if (g_use_window && gq > gk + window_size) v = -INFINITY;
                 if (g_use_alibi && v > -1e30f) {
                     /* ALiBi linear bias: subtract slope * (i - j). */

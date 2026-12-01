@@ -144,6 +144,39 @@ int main(void) {
     rc |= expect("outer steps == 1", tc_diloco_outer_steps_completed(d) == 1);
     rc |= expect("inner steps == 5", tc_diloco_inner_steps_completed(d) == 5);
 
+    /* Adam must retain both moments between outer rounds.  With two unit
+     * deltas and beta1=beta2=0.5, lr=0.1, the cumulative scalar update is
+     * 0.15731322.  Resetting the packed 2N state to N before each call loses
+     * the first round and produces 0.14142136 instead. */
+    tc_diloco_config adam_cfg = {0};
+    adam_cfg.inner_steps = 1;
+    adam_cfg.outer_lr = 0.1f;
+    adam_cfg.outer_momentum = 0.5f;
+    adam_cfg.outer_beta2 = 0.5f;
+    adam_cfg.outer_eps = 1e-8f;
+    adam_cfg.outer_optimizer = TC_DILOCO_OUTER_ADAM;
+    adam_cfg.compress = TC_DILOCO_COMPRESS_NONE;
+    tc_diloco_ctx* adam = NULL;
+    tc_buffer* adam_theta = NULL;
+    rc |= expect("adam diloco init", tc_diloco_init(dist, &adam_cfg, &adam) == TC_OK);
+    rc |= expect("adam buffer alloc", tc_buffer_alloc(ctx, sizeof(float), &adam_theta) == TC_OK);
+    float* adam_value = NULL;
+    tc_buffer_map(adam_theta, (void**)&adam_value);
+    adam_value[0] = 0.0f;
+    rc |= expect("adam add param",
+                 tc_diloco_add_parameter(adam, "adam", adam_theta, 1, TC_DTYPE_F32) == TC_OK);
+    bool adam_pending = false;
+    adam_value[0] = 1.0f;
+    rc |= expect("adam round 1 step", tc_diloco_step(adam, &adam_pending) == TC_OK && adam_pending);
+    rc |= expect("adam round 1 apply", tc_diloco_apply_outer(adam) == TC_OK);
+    adam_value[0] += 1.0f;
+    adam_pending = false;
+    rc |= expect("adam round 2 step", tc_diloco_step(adam, &adam_pending) == TC_OK && adam_pending);
+    rc |= expect("adam round 2 apply", tc_diloco_apply_outer(adam) == TC_OK);
+    rc |= expect("adam retains moments", fabsf(adam_value[0] - 0.15731322f) < 1e-6f);
+    tc_diloco_finalize(adam);
+    tc_buffer_free(ctx, adam_theta);
+
     /* Cleanup. */
     tc_diloco_finalize(d);
     tc_buffer_free(ctx, theta);

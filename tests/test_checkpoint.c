@@ -49,6 +49,9 @@ int main(void) {
         return 1;
     }
 
+    uint64_t baseline_l0, resident_l0;
+    if (tc_memory_tier_usage(ctx, TC_TIER_L0_DEVICE, &baseline_l0, NULL) != TC_OK) return 1;
+
     /* Allocate + fill. */
     tc_buffer* buf = NULL;
     if (tc_buffer_alloc(ctx, N_ELEMS * sizeof(float), &buf) != TC_OK) {
@@ -99,6 +102,8 @@ int main(void) {
         return 1;
     }
     const uint64_t expected_bytes = N_ELEMS * sizeof(float);
+    if (tc_memory_tier_usage(ctx, TC_TIER_L0_DEVICE, &resident_l0, NULL) != TC_OK ||
+        resident_l0 != baseline_l0) return 1;
     if (tc_checkpoint_total_bytes_discarded() != expected_bytes) {
         fprintf(stderr, "bytes_discarded=%llu, expected %llu\n",
             (unsigned long long)tc_checkpoint_total_bytes_discarded(),
@@ -120,6 +125,8 @@ int main(void) {
         fprintf(stderr, "realize failed\n");
         return 1;
     }
+    if (tc_memory_tier_usage(ctx, TC_TIER_L0_DEVICE, &resident_l0, NULL) != TC_OK ||
+        resident_l0 != baseline_l0 + expected_bytes) return 1;
     if (recompute_count != 1) {
         fprintf(stderr, "recompute called %d times, expected 1\n", recompute_count);
         return 1;

@@ -80,7 +80,9 @@ tc_diloco_config cfg = {
     .quorum_floor = 0,               /* 0 = anchor plus one */
 };
 tc_diloco_ctx* d = NULL;
-tc_diloco_init(cross_site, &cfg, &d);
+/* v2 is required when passing the quorum_floor extension. */
+tc_diloco_init_ex(cross_site, &cfg, sizeof(cfg),
+                  TC_DILOCO_CONFIG_ABI_VERSION_CURRENT, &d);
 
 /* 3. Register parameters once. */
 tc_diloco_add_parameter(d, "blk.0.attn_q.weight", theta_q, n_q_elems, TC_DTYPE_F16);

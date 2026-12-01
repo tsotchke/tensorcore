@@ -28,8 +28,8 @@ extern "C" {
 #endif
 
 #define TENSORCORE_VERSION_MAJOR 0
-#define TENSORCORE_VERSION_MINOR 1
-#define TENSORCORE_VERSION_PATCH 23
+#define TENSORCORE_VERSION_MINOR 2
+#define TENSORCORE_VERSION_PATCH 0
 
 const char* tc_version(void);
 

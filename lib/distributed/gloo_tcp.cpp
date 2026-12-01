@@ -165,6 +165,18 @@ void socket_close(tc_socket_t fd) {
 #endif
 }
 
+/* Preserve descriptor ownership (a ring neighbour may alias the same fd).
+ * An incomplete reply is terminal for this stream; the next collect must
+ * use the existing restart/quorum path to announce the reduced cohort. */
+void stop_elastic_peer(tc_socket_t fd) {
+    if (!socket_valid(fd)) return;
+#if defined(_WIN32)
+    ::shutdown(fd, SD_BOTH);
+#else
+    ::shutdown(fd, SHUT_RDWR);
+#endif
+}
+
 bool socket_set_nonblocking(tc_socket_t fd, bool enabled, long* old_flags) {
 #if defined(_WIN32)
     (void)old_flags;
@@ -1700,10 +1712,9 @@ extern "C" TC_GLOO_HIDDEN int tc_gloo_diloco_elastic_step(
     uint32_t quorum,
     uint64_t* inout_member_mask,
     uint64_t* inout_topology_epoch,
-    uint64_t* out_weight_total,
-    uint64_t* out_late_loss_mask) {
+    uint64_t* out_weight_total) {
     if (!s || !payload_in || !dense_out || !inout_member_mask ||
-        !inout_topology_epoch || !out_weight_total || !out_late_loss_mask ||
+        !inout_topology_epoch || !out_weight_total ||
         world_size < 1 || world_size > 64 || rank < 0 || rank >= world_size ||
         weight == 0 || n_total == 0 || n_total > 0xffffffffu ||
         payload_bytes > 0xffffffffu) {
@@ -1711,7 +1722,6 @@ extern "C" TC_GLOO_HIDDEN int tc_gloo_diloco_elastic_step(
     }
     size_t dense_bytes = 0;
     if (!checked_f32_bytes(n_total, &dense_bytes)) return -1;
-    *out_late_loss_mask = 0;
 
     if (rank != 0) {
         uint8_t request[kElasticRequestBytes];
@@ -1828,7 +1838,7 @@ extern "C" TC_GLOO_HIDDEN int tc_gloo_diloco_elastic_step(
         for (int r = 1; r < world_size; ++r) {
             if ((surviving_mask & (UINT64_C(1) << r)) == 0) continue;
             if (!elastic_write_all(s->peer_conns[r], reply, sizeof(reply))) {
-                *out_late_loss_mask |= (UINT64_C(1) << r);
+                stop_elastic_peer(s->peer_conns[r]);
             }
         }
         *inout_member_mask = surviving_mask;
@@ -1865,7 +1875,7 @@ extern "C" TC_GLOO_HIDDEN int tc_gloo_diloco_elastic_step(
                 if ((surviving_mask & (UINT64_C(1) << peer)) == 0) continue;
                 if (!elastic_write_all(s->peer_conns[peer], reply,
                                        sizeof(reply))) {
-                    *out_late_loss_mask |= (UINT64_C(1) << peer);
+                    stop_elastic_peer(s->peer_conns[peer]);
                 }
             }
             *inout_member_mask = surviving_mask;
@@ -1884,11 +1894,10 @@ extern "C" TC_GLOO_HIDDEN int tc_gloo_diloco_elastic_step(
     for (int r = 1; r < world_size; ++r) {
         if ((surviving_mask & (UINT64_C(1) << r)) == 0) continue;
         /* A peer that dies after contributing still contributed: this
-         * round's average stands. It is simply not in the next one, which
-         * is what out_late_loss_mask tells the caller. */
+         * round's average stands. It is simply not in the next one, as negotiated by the next collection. */
         if (!elastic_write_all(s->peer_conns[r], reply, sizeof(reply)) ||
             !elastic_write_all(s->peer_conns[r], dense_out, dense_bytes)) {
-            *out_late_loss_mask |= (UINT64_C(1) << r);
+            stop_elastic_peer(s->peer_conns[r]);
         }
     }
 
@@ -1918,8 +1927,7 @@ extern "C" TC_GLOO_HIDDEN int  tc_gloo_allgather(GlooState*, int, int, void*, si
 extern "C" TC_GLOO_HIDDEN int  tc_gloo_sparse_allreduce(GlooState*, int, int, const void*, size_t, float*, size_t) { return -1; }
 extern "C" TC_GLOO_HIDDEN int  tc_gloo_diloco_elastic_step(
     GlooState*, int, int, uint64_t, uint32_t, uint64_t, int, const void*,
-    size_t, float*, size_t, uint32_t, uint64_t*, uint64_t*, uint64_t*,
-    uint64_t*) { return -1; }
+    size_t, float*, size_t, uint32_t, uint64_t*, uint64_t*, uint64_t*) { return -1; }
 extern "C" TC_GLOO_HIDDEN int  tc_gloo_barrier(GlooState*, int, int) { return -1; }
 
 #endif

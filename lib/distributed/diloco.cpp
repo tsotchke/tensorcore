@@ -84,8 +84,7 @@ extern "C" TC_DILOCO_INTERNAL_SYMBOL int tc_gloo_diloco_elastic_step(
     uint32_t quorum,
     uint64_t* inout_member_mask,
     uint64_t* inout_topology_epoch,
-    uint64_t* out_weight_total,
-    uint64_t* out_late_loss_mask);
+    uint64_t* out_weight_total);
 
 /* Sparse pack primitives from lib/distributed/sparse_compress.cpp. */
 extern "C" TC_DILOCO_INTERNAL_SYMBOL size_t tc_diloco_sparse_pack(float* delta_fp32, size_t n,
@@ -1219,8 +1218,15 @@ namespace {
 void apply_outer_optimizer(Parameter& p, const std::vector<float>& delta_avg,
                            const tc_diloco_config& cfg) {
     /* delta_avg has been all-reduced and averaged across ranks. */
-    if (p.outer_momentum.size() != p.num_elements) {
-        p.outer_momentum.assign(p.num_elements, 0.0f);
+    /* Adam stores both moments in this vector (m followed by v).  Do not
+     * normalize it to N elements on every call: that would erase the state
+     * immediately before the second and subsequent Adam updates. */
+    const size_t optimizer_state_size =
+        cfg.outer_optimizer == TC_DILOCO_OUTER_ADAM
+            ? 2 * p.num_elements
+            : p.num_elements;
+    if (p.outer_momentum.size() != optimizer_state_size) {
+        p.outer_momentum.assign(optimizer_state_size, 0.0f);
     }
     const float lr = cfg.outer_lr;
     const float mu = cfg.outer_momentum;
@@ -1297,11 +1303,35 @@ void apply_outer_optimizer(Parameter& p, const std::vector<float>& delta_avg,
  * Public API
  * ------------------------------------------------------------------------ */
 
-extern "C" tc_status_t tc_diloco_init(tc_dist_ctx* dist_ctx,
-                                       const tc_diloco_config* cfg,
-                                       tc_diloco_ctx** out) {
-    if (!cfg || !out) return TC_ERR_INVALID_ARG;
+extern "C" tc_status_t tc_diloco_init_ex(tc_dist_ctx* dist_ctx,
+                                          const void* cfg_data,
+                                          size_t cfg_size,
+                                          uint32_t cfg_abi_version,
+                                          tc_diloco_ctx** out) {
+    if (!out) return TC_ERR_INVALID_ARG;
     *out = nullptr;
+    if (!cfg_data) return TC_ERR_INVALID_ARG;
+    if (cfg_abi_version == TC_DILOCO_CONFIG_ABI_VERSION_1) {
+        if (cfg_size < TC_DILOCO_CONFIG_V1_SIZE) return TC_ERR_ABI_MISMATCH;
+    } else if (cfg_abi_version == TC_DILOCO_CONFIG_ABI_VERSION_2) {
+        if (cfg_size < TC_DILOCO_CONFIG_V2_SIZE) return TC_ERR_ABI_MISMATCH;
+    } else {
+        return TC_ERR_ABI_MISMATCH;
+    }
+    /* Normalize into a complete local object before validation.  In
+     * particular, never read quorum_floor from a legacy 32-byte caller. */
+    tc_diloco_config normalized{};
+    /* A v1 declaration is authoritative even when the backing allocation is
+     * larger: never consume a future extension through the old contract. */
+    const size_t declared_size =
+        cfg_abi_version == TC_DILOCO_CONFIG_ABI_VERSION_1
+            ? TC_DILOCO_CONFIG_V1_SIZE : TC_DILOCO_CONFIG_V2_SIZE;
+    const size_t copy_size = std::min(declared_size, sizeof(normalized));
+    std::memcpy(&normalized, cfg_data, copy_size);
+    if (cfg_abi_version == TC_DILOCO_CONFIG_ABI_VERSION_1) {
+        normalized.quorum_floor = 0;
+    }
+    const tc_diloco_config* cfg = &normalized;
     if (cfg->inner_steps <= 0) return TC_ERR_INVALID_ARG;
     static_assert(sizeof(tc_diloco_outer_optimizer_t) == sizeof(int));
     static_assert(sizeof(tc_diloco_compress_t) == sizeof(int));
@@ -1358,6 +1388,15 @@ extern "C" tc_status_t tc_diloco_init(tc_dist_ctx* dist_ctx,
     }
     *out = d;
     return TC_OK;
+}
+
+extern "C" tc_status_t tc_diloco_init(tc_dist_ctx* dist_ctx,
+                                       const tc_diloco_config* cfg,
+                                       tc_diloco_ctx** out) {
+    /* This symbol is the legacy ABI entry point.  It deliberately consumes
+     * only the v1 prefix, keeping old fixed-size callers safe. */
+    return tc_diloco_init_ex(dist_ctx, cfg, TC_DILOCO_CONFIG_V1_SIZE,
+                             TC_DILOCO_CONFIG_ABI_VERSION_1, out);
 }
 
 extern "C" tc_status_t tc_diloco_finalize(tc_diloco_ctx* d) {
@@ -1690,7 +1729,6 @@ tc_status_t compute_outer_round_elastic(
     const uint32_t quorum = effective_quorum(cfg, world);
     uint64_t mask = (member_mask ? member_mask : everyone) & everyone;
     uint64_t epoch = topology_epoch;
-    uint64_t late_loss = 0;
     size_t bytes_sent = 0;
 
     outcome.world_size = (uint32_t)world;
@@ -1767,13 +1805,11 @@ tc_status_t compute_outer_round_elastic(
 
             std::vector<float> merged(p.num_elements, 0.0f);
             uint64_t step_weight_total = 0;
-            uint64_t step_late_loss = 0;
             const int rc = tc_gloo_diloco_elastic_step(
                 gloo, world, rank, round_id, (uint32_t)index, weight,
                 sparse ? 1 : 0, payload, payload_bytes,
                 merged.data(), p.num_elements, quorum,
-                &mask, &epoch, &step_weight_total, &step_late_loss);
-            late_loss |= step_late_loss;
+                &mask, &epoch, &step_weight_total);
             bytes_sent += payload_bytes;
 
             if (rc == 1) { restart = true; break; }
@@ -1801,9 +1837,11 @@ tc_status_t compute_outer_round_elastic(
         outcome.dropped_mask = everyone & ~attempt_mask;
         outcome.arrived_ranks = mask_popcount(attempt_mask);
         outcome.dropped_ranks = mask_popcount(outcome.dropped_mask);
-        /* A rank that died after contributing still contributed, so it is
-         * in this round's arrived set and out of the next round's. */
-        outcome.next_member_mask = attempt_mask & ~late_loss;
+        /* RESULT's mask is the only committed next-round membership. A late
+         * write failure shuts down the affected stream; the next
+         * parameter/round then observes the closed peer and negotiates the
+         * reduced mask and epoch through the existing retry path. */
+        outcome.next_member_mask = mask;
         outcome.topology_epoch = epoch;
         outcome.weight_total = weight_total;
         outcome.outcome = (outcome.dropped_ranks == 0)

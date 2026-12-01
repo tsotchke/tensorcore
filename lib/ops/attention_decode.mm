@@ -57,37 +57,6 @@ uint32_t rows_per_threadgroup(int M) {
     return (uint32_t)rpt;
 }
 
-/* Host-side bounds check of every page a row will touch (the buffers are
- * unified memory, so this is a read of the int tables). */
-tc_status_t check_pages(const tc_attention_decode_desc* d,
-                        const tc_buffer* block_table, const tc_buffer* row_seq,
-                        const tc_buffer* ctx_lens, size_t kv_bytes,
-                        uint64_t sblk, uint64_t stok, uint64_t shead) {
-    const int32_t* bt = (const int32_t*)[block_table->mtl contents];
-    const int32_t* rs = row_seq ? (const int32_t*)[row_seq->mtl contents] : nullptr;
-    const int32_t* cl = (const int32_t*)[ctx_lens->mtl contents];
-    if (!bt || !cl || (row_seq && !rs)) return TC_ERR_INVALID_ARG;
-    const size_t bt_entries = block_table->bytes / sizeof(int32_t);
-    const uint64_t row = tc_attention_decode_kv_row_bytes(d);
-    const uint64_t last = (uint64_t)(d->block_size - 1) * stok
-                        + (uint64_t)(d->num_kv_heads - 1) * shead + row;
-    for (int m = 0; m < d->num_rows; ++m) {
-        const int L = cl[m];
-        if (L < 1 || L > d->max_ctx_len) return TC_ERR_INVALID_ARG;
-        const int seq = rs ? rs[m] : 0;
-        if (seq < 0) return TC_ERR_INVALID_ARG;
-        const int nblk = (L + d->block_size - 1) / d->block_size;
-        const size_t first = (size_t)seq * (size_t)d->max_blocks_per_seq;
-        if (first + (size_t)nblk > bt_entries) return TC_ERR_INVALID_SHAPE;
-        for (int b = 0; b < nblk; ++b) {
-            const int32_t page = bt[first + (size_t)b];
-            if (page < 0) return TC_ERR_INVALID_ARG;
-            if ((uint64_t)page * sblk + last > (uint64_t)kv_bytes) return TC_ERR_INVALID_SHAPE;
-        }
-    }
-    return TC_OK;
-}
-
 /* Everything both entry points share: validation, pipelines, parameters.
  * Encodes split then combine on `enc` (a serial compute encoder). */
 struct Prepared {
@@ -109,7 +78,7 @@ tc_status_t prepare(tc_context* ctx, const tc_attention_decode_desc* d,
 
     const int M = d->num_rows, Hq = d->num_q_heads, Hkv = d->num_kv_heads, D = d->head_dim;
     const int S = tc_attn_decode_split_tokens(d);
-    const int ns_max = (d->max_ctx_len + S - 1) / S;
+    const int ns_max = 1 + (d->max_ctx_len - 1) / S;
     uint64_t sblk, stok, shead;
     tc_attention_decode_strides(d, &sblk, &stok, &shead);
     const uint64_t align = d->kv_format == TC_KV_Q8_0 ? 2u : 16u;
@@ -128,7 +97,10 @@ tc_status_t prepare(tc_context* ctx, const tc_attention_decode_desc* d,
     if ((st = tc_buffer_validate(ctx, V_cache, 1)) != TC_OK) return st;
     if (host_page_check) {
         const size_t kv_bytes = K_cache->bytes < V_cache->bytes ? K_cache->bytes : V_cache->bytes;
-        if ((st = check_pages(d, block_table, row_seq, ctx_lens, kv_bytes, sblk, stok, shead)) != TC_OK)
+        if ((st = tc_attention_decode_check_pages(
+                d, (const int32_t*)[block_table->mtl contents], block_table->bytes / sizeof(int32_t),
+                row_seq ? (const int32_t*)[row_seq->mtl contents] : nullptr,
+                (const int32_t*)[ctx_lens->mtl contents], kv_bytes)) != TC_OK)
             return st;
     }
 

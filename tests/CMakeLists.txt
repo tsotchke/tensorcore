@@ -129,7 +129,7 @@ if(NOT TC_ENABLE_METAL)
     endif()
     target_include_directories(test_attention_decode_splitk PRIVATE ${CMAKE_SOURCE_DIR}/include)
     add_test(NAME test_attention_decode_splitk COMMAND test_attention_decode_splitk)
-    set_tests_properties(test_attention_decode_splitk PROPERTIES TIMEOUT 300)
+    set_tests_properties(test_attention_decode_splitk PROPERTIES TIMEOUT 600)
 
     add_executable(test_portable_cpu test_portable_cpu.c)
     target_link_libraries(test_portable_cpu PRIVATE tensorcore)

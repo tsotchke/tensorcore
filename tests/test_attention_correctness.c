@@ -49,7 +49,7 @@ static float f16_to_f32(uint16_t h) {
     return v.f;
 }
 
-static void ref_attention(int B, int H, int Sq, int Sk, int D, int causal,
+static void ref_attention(int B, int H, int Sq, int Sk, int D, int causal, int window,
                           float scale,
                           const float* Q, const float* K, const float* V,
                           float* O) {
@@ -60,7 +60,9 @@ static void ref_attention(int B, int H, int Sq, int Sk, int D, int causal,
                 double* s = (double*)calloc(Sk, sizeof(double));
                 double m = -INFINITY;
                 for (int k = 0; k < Sk; ++k) {
-                    if (causal && k > q) { s[k] = -INFINITY; continue; }
+                    if ((causal && k > q) || (window && q - k > window)) {
+                        s[k] = -INFINITY; continue;
+                    }
                     double dot = 0.0;
                     for (int d = 0; d < D; ++d) {
                         const float qv = Q[((b*H + h)*Sq + q)*D + d];
@@ -89,7 +91,7 @@ static void ref_attention(int B, int H, int Sq, int Sk, int D, int causal,
     }
 }
 
-static int run_case(tc_context* ctx, int B, int H, int Sq, int Sk, int D);
+static int run_case(tc_context* ctx, int B, int H, int Sq, int Sk, int D, int causal, int window);
 
 static int run_gqa_case(tc_context* ctx, int B, int H, int KV_H, int Sq, int Sk, int D);
 
@@ -110,13 +112,21 @@ int main(void) {
 
     int rc = 0;
     /* MHA D=64 */
-    rc |= run_case(ctx, 1, 2,  64,  64,  64);
-    rc |= run_case(ctx, 1, 2, 128, 128,  64);
-    rc |= run_case(ctx, 1, 4, 256, 256,  64);
+    rc |= run_case(ctx, 1, 2,  64,  64,  64, 1, 0);
+    rc |= run_case(ctx, 1, 2, 128, 128,  64, 1, 0);
+    rc |= run_case(ctx, 1, 4, 256, 256,  64, 1, 0);
     /* MHA D=128 (llama standard) */
-    rc |= run_case(ctx, 1, 2,  64,  64, 128);
-    rc |= run_case(ctx, 1, 2, 128, 128, 128);
-    rc |= run_case(ctx, 1, 4, 256, 256, 128);
+    rc |= run_case(ctx, 1, 2,  64,  64, 128, 1, 0);
+    rc |= run_case(ctx, 1, 2, 128, 128, 128, 1, 0);
+    rc |= run_case(ctx, 1, 4, 256, 256, 128, 1, 0);
+    /* Rectangular attention must exclude zero-padded keys from the softmax. */
+    rc |= run_case(ctx, 1, 2, 83, 51, 64, 0, 0);
+    rc |= run_case(ctx, 1, 2, 83, 51, 128, 0, 0);
+    rc |= run_case(ctx, 1, 2, 83, 51, 64, 1, 0);
+    rc |= run_case(ctx, 1, 2, 83, 51, 128, 1, 0);
+    /* Windows span tile boundaries and can exclude whole leading KV tiles. */
+    rc |= run_case(ctx, 1, 2, 79, 71, 64, 1, 19);
+    rc |= run_case(ctx, 1, 2, 79, 71, 128, 0, 19);
     /* GQA: kv_heads = heads/4 (llama-3 70B-style) and kv_heads = heads/2. */
     rc |= run_gqa_case(ctx, 1, 4, 1,  64,  64, 64);   /* MQA: 1 KV head    */
     rc |= run_gqa_case(ctx, 1, 4, 2, 128, 128, 64);   /* GQA: 2 KV heads   */
@@ -517,9 +527,8 @@ static int run_gqa_case(tc_context* ctx, int B, int H, int KV_H, int Sq, int Sk,
     return (s == TC_OK && scaled < 2e-2) ? 0 : 9;
 }
 
-static int run_case(tc_context* ctx, int B, int H, int Sq, int Sk, int D) {
+static int run_case(tc_context* ctx, int B, int H, int Sq, int Sk, int D, int causal, int window) {
     const float scale = 1.0f / sqrtf((float)D);
-    const int causal = 1;
 
     const size_t qkv_elems = (size_t)B * H * Sq * D;
     const size_t kv_elems  = (size_t)B * H * Sk * D;
@@ -556,12 +565,13 @@ static int run_case(tc_context* ctx, int B, int H, int Sq, int Sk, int D) {
     }
     memset(Op, 0, qkv_elems * sizeof(uint16_t));
 
-    ref_attention(B, H, Sq, Sk, D, causal, scale, Qf, Kf, Vf, Or);
+    ref_attention(B, H, Sq, Sk, D, causal, window, scale, Qf, Kf, Vf, Or);
 
     tc_attention_desc d = {0};
     d.batch = B; d.heads = H; d.seq_q = Sq; d.seq_kv = Sk; d.head_dim = D;
     d.io_dtype = TC_DTYPE_F16; d.accum_dtype = TC_DTYPE_F32;
     d.softmax_scale = scale; d.causal = causal; d.return_lse = 0;
+    d.window_size = window;
     tc_status_t s = tc_attention_forward(ctx, &d, Q, K, V, O, NULL);
 
     double max_abs = 0.0, sum_sq_err = 0.0, sum_sq_ref = 0.0;

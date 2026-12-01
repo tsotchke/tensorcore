@@ -238,6 +238,10 @@ TC_DILOCO_ASYNC_RUNNING = 1
 TC_DILOCO_ASYNC_READY = 2
 TC_DILOCO_ASYNC_FAILED = 3
 
+TC_DILOCO_CONFIG_ABI_VERSION_1 = 1
+TC_DILOCO_CONFIG_ABI_VERSION_2 = 2
+TC_DILOCO_CONFIG_ABI_VERSION_CURRENT = TC_DILOCO_CONFIG_ABI_VERSION_2
+
 TC_DILOCO_STATE_ABI_VERSION_1 = 1
 TC_DILOCO_STATE_ABI_VERSION_2 = 2
 TC_DILOCO_STATE_ABI_VERSION_3 = 3
@@ -1218,6 +1222,14 @@ if _lib is not None:
     _lib.tc_cuda_last_kernel_name.restype = c_char_p
     _lib.tc_diloco_init.argtypes = [c_void_p, POINTER(TCDiLoCoConfig), POINTER(c_void_p)]
     _lib.tc_diloco_init.restype = c_int
+    # Older shared libraries do not export the sized entry point yet; keep
+    # import/layout checks usable while retaining the safe path for new libs.
+    try:
+        _lib.tc_diloco_init_ex.argtypes = [
+            c_void_p, c_void_p, c_size_t, c_uint32, POINTER(c_void_p)]
+        _lib.tc_diloco_init_ex.restype = c_int
+    except AttributeError:
+        pass
     _lib.tc_diloco_finalize.argtypes = [c_void_p]
     _lib.tc_diloco_finalize.restype = c_int
     _lib.tc_diloco_add_parameter.argtypes = [c_void_p, c_char_p, c_void_p, c_size_t, c_int]
@@ -2117,7 +2129,17 @@ def diloco_init(dist, config=None, **kwargs):
     """Create a DiLoCo context layered on an existing distributed context."""
     cfg = config if config is not None else diloco_config(**kwargs)
     handle = c_void_p()
-    _check(_lib.tc_diloco_init(_as_handle(dist), byref(cfg), byref(handle)))
+    if hasattr(_lib, "tc_diloco_init_ex"):
+        status = _lib.tc_diloco_init_ex(
+            _as_handle(dist), byref(cfg), c_size_t(ctypes.sizeof(TCDiLoCoConfig)),
+            c_uint32(TC_DILOCO_CONFIG_ABI_VERSION_CURRENT), byref(handle))
+    else:
+        if cfg.quorum_floor != 0:
+            raise RuntimeError(
+                "the loaded tensorcore library lacks tc_diloco_init_ex; "
+                "nonzero quorum_floor requires the sized DiLoCo ABI")
+        status = _lib.tc_diloco_init(_as_handle(dist), byref(cfg), byref(handle))
+    _check(status)
     return handle
 
 

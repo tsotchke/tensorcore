@@ -29,6 +29,9 @@ extern "C" tc_status_t tc_attention_decode_splitk(tc_context* ctx,
     if ((st = tc_buffer_validate(ctx, O, el * (d->o_format == TC_ATTN_IO_F32 ? 4u : 2u))) != TC_OK) return st;
     if ((st = tc_buffer_validate(ctx, ctx_lens, (size_t)d->num_rows * 4u)) != TC_OK) return st;
     if (row_seq && (st = tc_buffer_validate(ctx, row_seq, (size_t)d->num_rows * 4u)) != TC_OK) return st;
+    if ((st = tc_buffer_validate(ctx, block_table, (size_t)d->max_blocks_per_seq * sizeof(int32_t))) != TC_OK) return st;
+    if ((st = tc_buffer_validate(ctx, K_cache, 1)) != TC_OK) return st;
+    if ((st = tc_buffer_validate(ctx, V_cache, 1)) != TC_OK) return st;
     void *q = nullptr, *k = nullptr, *v = nullptr, *bt = nullptr, *rs = nullptr, *cl = nullptr, *o = nullptr;
     if (tc_buffer_map(const_cast<tc_buffer*>(Q), &q) != TC_OK ||
         tc_buffer_map(const_cast<tc_buffer*>(K_cache), &k) != TC_OK ||
@@ -39,6 +42,11 @@ extern "C" tc_status_t tc_attention_decode_splitk(tc_context* ctx,
         return TC_ERR_INVALID_ARG;
     if (row_seq && tc_buffer_map(const_cast<tc_buffer*>(row_seq), &rs) != TC_OK)
         return TC_ERR_INVALID_ARG;
+    const size_t k_bytes = tc_buffer_size(K_cache), v_bytes = tc_buffer_size(V_cache);
+    st = tc_attention_decode_check_pages(d, (const int32_t*)bt, tc_buffer_size(block_table) / sizeof(int32_t),
+                                         (const int32_t*)rs, (const int32_t*)cl,
+                                         k_bytes < v_bytes ? k_bytes : v_bytes);
+    if (st != TC_OK) return st;
     st = tc_attention_decode_splitk_ref(d, (const uint16_t*)q, k, v, (const int32_t*)bt,
                                         (const int32_t*)rs, (const int32_t*)cl, (uint16_t*)o);
     return tc_record_dispatch("tc_attention_decode_splitk", TC_BACKEND_PORTABLE_CPU, st);

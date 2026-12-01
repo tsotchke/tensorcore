@@ -245,6 +245,10 @@ if not evidence["hip_build_enabled"]:
 ctx = tc.init()
 try:
     evidence["device_count"] = tc.hip_device_count()
+    if os.environ.get("TC_HIP_REQUIRE_AMD") == "1" and info["vendor"] != tc.TC_HIP_VENDOR_AMD:
+        evidence["runtime_status"] = "wrong_device_vendor"
+        write_evidence(evidence)
+        raise SystemExit("AMD qualification requires a selected AMD HIP device")
     try:
         tc.hip_init(ctx)
     except tc.TensorcoreError as exc:
@@ -258,6 +262,10 @@ try:
     info = tc.hip_device_at(0)
     evidence["device"] = info
     evidence["device_count"] = tc.hip_device_count()
+    if os.environ.get("TC_HIP_REQUIRE_AMD") == "1" and info["vendor"] != tc.TC_HIP_VENDOR_AMD:
+        evidence["runtime_status"] = "wrong_device_vendor"
+        write_evidence(evidence)
+        raise SystemExit("AMD qualification requires a selected AMD HIP device")
 
     if not evidence["hip_gemm_enabled"]:
         evidence["runtime_status"] = "runtime_only_no_hipblas"
@@ -281,7 +289,7 @@ try:
         tc.gemm(ctx, A, B, C, 2, 2, 2, dtype="f32", accum="f32")
         out = (ctypes.c_float * 4).from_address(tc.buffer_map(C).value)
         expected = (19.0, 22.0, 43.0, 50.0)
-        if any(math.fabs(out[i] - expected[i]) > 1e-4 for i in range(4)):
+        if any(not math.isclose(out[i], expected[i], rel_tol=0.0, abs_tol=1e-4) for i in range(4)):
             raise SystemExit(f"bad HIP f32 GEMM output: {[out[i] for i in range(4)]}")
         evidence["backend"] = tc.last_backend_name()
         evidence["kernel"] = tc.hip_last_kernel_name()
@@ -311,7 +319,7 @@ try:
             tc.gemm(ctx, A16, B16, C16, 2, 2, 2, dtype="f16", accum="f32")
             out16_bits = (ctypes.c_uint16 * 4).from_address(tc.buffer_map(C16).value)
             out16 = [half_value(out16_bits[i]) for i in range(4)]
-            if any(math.fabs(out16[i] - expected[i]) > 1e-3 for i in range(4)):
+            if any(not math.isclose(out16[i], expected[i], rel_tol=0.0, abs_tol=1e-3) for i in range(4)):
                 raise SystemExit(f"bad HIP f16 GEMM output: {out16}")
             backend16 = tc.last_backend_name()
             kernel16 = tc.hip_last_kernel_name()
@@ -341,6 +349,10 @@ try:
 
     add_function(evidence, "lib/hip/gemm.cpp", "hip_gemm_sgemm")
     add_function(evidence, "lib/hip/gemm.cpp", "hip_gemm_hgemm")
+    if os.environ.get("TC_HIP_REQUIRE_AMD") == "1" and evidence["gemm_kernels"].get("hip_gemm_hgemm", {}).get("status") != "passed":
+        evidence["runtime_status"] = "missing_fp16_execution"
+        write_evidence(evidence)
+        raise SystemExit("AMD bring-up requires executed FP16 GEMM")
     evidence["runtime_status"] = "passed"
     write_evidence(evidence)
     print(

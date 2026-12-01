@@ -851,6 +851,10 @@ typedef struct {
 tc_status_t tc_diloco_init(tc_dist_ctx* dist_ctx,
                            const tc_diloco_config* cfg,
                            tc_diloco_ctx** out);
+tc_status_t tc_diloco_init_ex(tc_dist_ctx* dist_ctx,
+                              const void* cfg, size_t cfg_size,
+                              uint32_t cfg_abi_version,
+                              tc_diloco_ctx** out);
 tc_status_t tc_diloco_finalize(tc_diloco_ctx* d);
 tc_status_t tc_diloco_add_parameter(tc_diloco_ctx* d,
                                     const char* name,

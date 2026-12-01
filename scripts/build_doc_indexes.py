@@ -19,6 +19,7 @@ Adapted from attention/scripts/build_doc_indexes.py (documentation standard
 generated files, so every link must resolve.
 """
 from __future__ import annotations
+import argparse
 import re, subprocess, sys
 from pathlib import Path
 
@@ -152,16 +153,23 @@ def root_index(known: list[str]) -> str:
 
 
 def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--check', action='store_true', help='report stale indexes without changing files')
+    args = parser.parse_args()
     known = tracked()
-    written = 0
-    (ROOT / 'INDEX.md').write_text(root_index(known), encoding='utf-8'); written += 1
-    (ROOT / DOCS_INDEX).write_text(docs_index(known), encoding='utf-8'); written += 1
-    for f in FOLDERS:
-        folder = ROOT / f
-        if not folder.is_dir():
-            continue
-        (folder / 'README.md').write_text(folder_index(f, known), encoding='utf-8'); written += 1
-    print(f'wrote {written} index files over {len(known)} tracked documents')
+    outputs = {'INDEX.md': root_index(known), DOCS_INDEX: docs_index(known)}
+    for folder in FOLDERS:
+        if (ROOT / folder).is_dir():
+            outputs[f'{folder}/README.md'] = folder_index(folder, known)
+    for name, contents in outputs.items():
+        path = ROOT / name
+        if args.check:
+            if not path.is_file() or path.read_text(encoding='utf-8') != contents:
+                print(f'stale generated index: {name}', file=sys.stderr)
+                return 1
+        else:
+            path.write_text(contents, encoding='utf-8')
+    print(f"{'checked' if args.check else 'wrote'} {len(outputs)} document indexes")
     return 0
 
 

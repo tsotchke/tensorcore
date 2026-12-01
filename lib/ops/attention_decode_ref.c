@@ -78,6 +78,12 @@ TC_ATTN_DECODE_INTERNAL tc_status_t tc_attention_decode_validate_desc(const tc_a
         return TC_ERR_UNSUPPORTED_DTYPE;
     if (d->reserved0 != 0) return TC_ERR_INVALID_ARG;
     if (tc_attention_decode_kv_row_bytes(d) == 0) return TC_ERR_INVALID_ARG;
+    /* Check dimensions before any backend forms byte counts. */
+    const size_t head_rows_limit = SIZE_MAX / sizeof(float) / (size_t)d->head_dim;
+    if ((size_t)d->num_rows > head_rows_limit / (size_t)d->num_q_heads) return TC_ERR_INVALID_SHAPE;
+    const size_t splits = 1u + (size_t)(d->max_ctx_len - 1) / (size_t)S;
+    const size_t ws_limit = SIZE_MAX / sizeof(float) / ((size_t)d->head_dim + 2u) / splits;
+    if ((size_t)d->num_rows > ws_limit / (size_t)d->num_q_heads) return TC_ERR_INVALID_SHAPE;
     if (!(d->softmax_scale == d->softmax_scale)) return TC_ERR_INVALID_ARG;
     return TC_OK;
 }
@@ -92,10 +98,45 @@ TC_ATTN_DECODE_INTERNAL void tc_attention_decode_strides(const tc_attention_deco
                                      : row * (uint64_t)d->num_kv_heads * (uint64_t)d->block_size;
 }
 
+tc_status_t tc_attention_decode_check_pages(const tc_attention_decode_desc* d,
+                                           const int32_t* table, size_t entries,
+                                           const int32_t* sequences, const int32_t* lengths,
+                                           size_t kv_bytes) {
+    if (!table || !lengths) return TC_ERR_INVALID_ARG;
+    uint64_t block, token, head;
+    tc_attention_decode_strides(d, &block, &token, &head);
+    const uint64_t row = tc_attention_decode_kv_row_bytes(d);
+    if (!d->kv_block_stride_bytes &&
+        row * (uint64_t)d->num_kv_heads > UINT64_MAX / (uint64_t)d->block_size)
+        return TC_ERR_INVALID_SHAPE;
+    if (kv_bytes < row || !block || !token || !head) return TC_ERR_INVALID_SHAPE;
+    uint64_t remaining = kv_bytes - row;
+    const uint64_t last_token = (uint64_t)(d->block_size - 1);
+    const uint64_t last_head = (uint64_t)(d->num_kv_heads - 1);
+    if (last_token > remaining / token) return TC_ERR_INVALID_SHAPE;
+    remaining -= last_token * token;
+    if (last_head > remaining / head) return TC_ERR_INVALID_SHAPE;
+    const uint64_t max_page = (remaining - last_head * head) / block;
+    for (int m = 0; m < d->num_rows; ++m) {
+        const int32_t length = lengths[m];
+        const int32_t seq = sequences ? sequences[m] : 0;
+        if (length < 1 || length > d->max_ctx_len || seq < 0) return TC_ERR_INVALID_ARG;
+        const uint64_t first = (uint64_t)seq * (uint64_t)d->max_blocks_per_seq;
+        const size_t blocks = 1u + (size_t)(length - 1) / (size_t)d->block_size;
+        if (first > entries || blocks > entries - (size_t)first) return TC_ERR_INVALID_SHAPE;
+        for (size_t b = 0; b < blocks; ++b) {
+            const int32_t page = table[(size_t)first + b];
+            if (page < 0) return TC_ERR_INVALID_ARG;
+            if ((uint64_t)page > max_page) return TC_ERR_INVALID_SHAPE;
+        }
+    }
+    return TC_OK;
+}
+
 size_t tc_attention_decode_splitk_workspace_bytes(const tc_attention_decode_desc* d) {
     if (tc_attention_decode_validate_desc(d) != TC_OK) return 0;
     const int S = tc_attn_decode_split_tokens(d);
-    const size_t ns = (size_t)((d->max_ctx_len + S - 1) / S);
+    const size_t ns = 1u + (size_t)(d->max_ctx_len - 1) / (size_t)S;
     return (size_t)d->num_rows * (size_t)d->num_q_heads * ns * ((size_t)d->head_dim + 2u) * 4u;
 }
 
@@ -157,7 +198,7 @@ tc_status_t tc_attention_decode_splitk_ref_ex(const tc_attention_decode_desc* d,
         if (L < 1 || L > d->max_ctx_len) return TC_ERR_INVALID_ARG;
     }
 
-    const int ns_max = (d->max_ctx_len + S - 1) / S;
+    const int ns_max = (1 + (d->max_ctx_len - 1) / S);
     float* pm  = (float*)malloc(sizeof(float) * (size_t)ns_max);
     float* pl  = (float*)malloc(sizeof(float) * (size_t)ns_max);
     float* pa  = (float*)malloc(sizeof(float) * (size_t)ns_max * (size_t)D);
@@ -174,7 +215,7 @@ tc_status_t tc_attention_decode_splitk_ref_ex(const tc_attention_decode_desc* d,
         const int L = ctx_lens[m];
         const int seq = row_seq ? row_seq[m] : 0;
         const int32_t* bt = block_table + (size_t)seq * (size_t)d->max_blocks_per_seq;
-        const int ns = (L + S - 1) / S;
+        const int ns = (1 + (L - 1) / S);
         for (int h = 0; h < Hq; ++h) {
             const int g = h / G;
             const size_t qo = ((size_t)m * Hq + h) * (size_t)D;

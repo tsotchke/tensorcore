@@ -56,6 +56,9 @@ pub const TC_DILOCO_STATE_ABI_VERSION_2: u32 = 2;
 pub const TC_DILOCO_STATE_ABI_VERSION_3: u32 = 3;
 pub const TC_DILOCO_STATE_ABI_VERSION_CURRENT: u32 = TC_DILOCO_STATE_ABI_VERSION_3;
 pub const TC_DILOCO_QUORUM_FLOOR_DEFAULT: c_int = 2;
+pub const TC_DILOCO_CONFIG_ABI_VERSION_1: u32 = 1;
+pub const TC_DILOCO_CONFIG_ABI_VERSION_2: u32 = 2;
+pub const TC_DILOCO_CONFIG_ABI_VERSION_CURRENT: u32 = TC_DILOCO_CONFIG_ABI_VERSION_2;
 pub const TC_DILOCO_CAPABILITIES_ABI_VERSION_CURRENT: u32 = 1;
 pub const TC_DILOCO_ROUND_MEMBERSHIP_ABI_VERSION_1: u32 = 1;
 pub const TC_DILOCO_ROUND_MEMBERSHIP_ABI_VERSION_CURRENT: u32 =
@@ -209,6 +212,22 @@ extern "C" {
     pub fn tc_mesh_allreduce_algorithm(group: *const c_void) -> *const c_char;
 }
 
+/// Initialize using the current, explicitly sized configuration ABI.  The
+/// legacy symbol remains available for callers holding a v1 prefix.
+pub unsafe fn tc_diloco_init_current(
+    dist_ctx: *mut c_void,
+    config: *const TcDiLoCoConfig,
+    out: *mut *mut c_void,
+) -> c_int {
+    tc_diloco_init_ex(
+        dist_ctx,
+        config,
+        std::mem::size_of::<TcDiLoCoConfig>(),
+        TC_DILOCO_CONFIG_ABI_VERSION_CURRENT,
+        out,
+    )
+}
+
 // ---------- Authenticated distributed transports ----------
 extern "C" {
     pub fn tc_dist_init_authenticated(
@@ -258,6 +277,13 @@ extern "C" {
     pub fn tc_diloco_init(
         dist_ctx: *mut c_void,
         config: *const TcDiLoCoConfig,
+        out: *mut *mut c_void,
+    ) -> c_int;
+    pub fn tc_diloco_init_ex(
+        dist_ctx: *mut c_void,
+        config: *const TcDiLoCoConfig,
+        config_size: size_t,
+        config_abi_version: u32,
         out: *mut *mut c_void,
     ) -> c_int;
     pub fn tc_diloco_finalize(diloco: *mut c_void) -> c_int;

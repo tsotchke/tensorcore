@@ -20,9 +20,45 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* Configuration ABI regression guards: legacy fixed-size callers must remain
+ * safe, while the quorum extension is available through the sized entrypoint. */
+_Static_assert(sizeof(tc_diloco_config_v1) == 32,
+               "DiLoCo v1 config ABI must remain 32 bytes");
+_Static_assert(offsetof(tc_diloco_config, quorum_floor) == 32,
+               "DiLoCo quorum extension must be append-only");
+_Static_assert(sizeof(tc_diloco_config) >= sizeof(tc_diloco_config_v1),
+               "DiLoCo v2 config must include the v1 prefix");
+
 #define N_ELEMS 32
 
 static int failures = 0;
+static int expect_status(const char* what, tc_status_t got, tc_status_t want);
+
+static void test_config_abi(void) {
+    tc_diloco_config cfg = {0};
+    tc_diloco_config_v1 legacy = {0};
+    tc_diloco_ctx* d = NULL;
+    unsigned char extended[sizeof(cfg) + 16];
+    cfg.inner_steps = 1;
+    cfg.outer_lr = 1.0f;
+    cfg.outer_optimizer = TC_DILOCO_OUTER_SGD;
+    cfg.compress = TC_DILOCO_COMPRESS_NONE;
+    memcpy(&legacy, &cfg, sizeof(legacy));
+    expect_status("legacy config init", tc_diloco_init(
+        NULL, (const tc_diloco_config*)&legacy, &d), TC_OK);
+    if (d) (void)tc_diloco_finalize(d);
+    d = NULL;
+    memcpy(extended, &cfg, sizeof(cfg));
+    memset(extended + sizeof(cfg), 0xa5, 16);
+    expect_status("sized config with tail", tc_diloco_init_ex(
+        NULL, extended, sizeof(extended), TC_DILOCO_CONFIG_ABI_VERSION_2, &d), TC_OK);
+    if (d) (void)tc_diloco_finalize(d);
+    expect_status("short config rejected", tc_diloco_init_ex(
+        NULL, &cfg, TC_DILOCO_CONFIG_V1_SIZE - 1,
+        TC_DILOCO_CONFIG_ABI_VERSION_1, &d), TC_ERR_ABI_MISMATCH);
+    expect_status("unknown config version rejected", tc_diloco_init_ex(
+        NULL, &cfg, sizeof(cfg), 99, &d), TC_ERR_ABI_MISMATCH);
+}
 
 static int expect_status(const char* what, tc_status_t got, tc_status_t want) {
     if (got == want) return 0;
@@ -824,6 +860,7 @@ int main(void) {
     tc_diloco_config bound_cfg;
 
     check_sha256_reference();
+    test_config_abi();
 
     if (expect_status("tc_init", tc_init(&ctx), TC_OK)) goto done;
     if (expect_status("dist init",

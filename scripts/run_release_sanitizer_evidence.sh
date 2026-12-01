@@ -90,6 +90,11 @@ on_exit() {
         set +e
         STATUS="failed"
         EXIT_STATUS="$exit_status"
+        case "$PHASE" in
+            configure) CONFIGURE_STATUS="failed" ;;
+            build) BUILD_STATUS="failed" ;;
+            ctest) CTEST_STATUS="failed" ;;
+        esac
         write_evidence
     fi
 }
@@ -107,8 +112,8 @@ cmake -S "$ROOT" -B "$BUILD_DIR" \
     -DTC_BUILD_TESTS=ON \
     -DTC_BUILD_BENCH=OFF \
     -DTC_BUILD_EXAMPLES=OFF \
-    -DCMAKE_C_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" \
-    -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" \
+    -DCMAKE_C_FLAGS="-O1 -fsanitize=address,undefined -fno-omit-frame-pointer" \
+    -DCMAKE_CXX_FLAGS="-O1 -fsanitize=address,undefined -fno-omit-frame-pointer" \
     -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined" \
     -DCMAKE_SHARED_LINKER_FLAGS="-fsanitize=address,undefined"
 CONFIGURE_STATUS="passed"
@@ -122,7 +127,7 @@ PHASE="ctest"
 CTEST_STATUS="running"
 ASAN_OPTIONS="detect_leaks=0:abort_on_error=1" \
 UBSAN_OPTIONS="halt_on_error=1:print_stacktrace=1" \
-    ctest --test-dir "$BUILD_DIR" --output-on-failure --parallel 4
+    ctest --test-dir "$BUILD_DIR" --output-on-failure --parallel 2
 CTEST_STATUS="passed"
 
 PHASE="complete"

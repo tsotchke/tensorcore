@@ -112,6 +112,10 @@ TC_INTERNAL_SYMBOL tc_status_t tc_buffer_validate(struct tc_context* ctx,
  * tc_checkpoint_discard rather than just toggling a flag. */
 TC_INTERNAL_SYMBOL tc_status_t tc_buffer_discard_storage(struct tc_buffer* buf);
 TC_INTERNAL_SYMBOL tc_status_t tc_buffer_reallocate_storage(struct tc_buffer* buf);
+/* Serialize checkpoint backing changes with tier migration on the same handle. */
+TC_INTERNAL_SYMBOL tc_status_t tc_checkpoint_change_storage(struct tc_buffer* buf, bool realize);
+TC_INTERNAL_SYMBOL void tc_checkpoint_end_recompute(struct tc_buffer* buf);
+
 TC_INTERNAL_SYMBOL int tc_buffer_is_discarded(const struct tc_buffer* buf);
 
 /* Memory-tiering lifecycle hooks (lib/core/memory_tier.cpp). */

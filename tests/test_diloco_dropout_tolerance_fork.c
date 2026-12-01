@@ -907,6 +907,394 @@ static int scenario_run(const scenario* s) {
     return rc ? 1 : 0;
 }
 
+/* Three-rank deterministic regression for a late result-write failure:
+ * rank 2 sends its full Round 1 contribution and exits before reading the
+ * broadcast reply, forcing the anchor's reply write to fail and invoke
+ * stop_elastic_peer(). Both surviving ranks (0 and 1) must still agree on
+ * Round 1's committed state and epoch, and then cleanly negotiate rank 2's
+ * drop in Round 2 with bitwise-identical weights and metadata. */
+static void expected_committed_dense_3(const float* base,
+                                       const float* d0,
+                                       const float* d1,
+                                       const float* d2,
+                                       float* out) {
+    const float inv = 1.0f / (float)(W_ANCHOR + W_PEER + W_DOOMED);
+    for (size_t i = 0; i < N_ELEMS; ++i) {
+        const float sum = (float)W_ANCHOR * d0[i] +
+                          (float)W_PEER * d1[i] +
+                          (float)W_DOOMED * d2[i];
+        out[i] = base[i] + sum * inv;
+    }
+}
+
+static int run_late_write_peer(const char* url, int rank,
+                               int ready_fd, int go_fd, int sent_fd) {
+    tc_context* ctx = NULL;
+    tc_dist_ctx* dist = NULL;
+    tc_diloco_ctx* d = NULL;
+    tc_buffer* theta = NULL;
+    float* values = NULL;
+    float base[N_ELEMS];
+    float d0[N_ELEMS];
+    float d1[N_ELEMS];
+    float d2[N_ELEMS];
+    float r1_want[N_ELEMS];
+    float r2_want[N_ELEMS];
+    int rc = 0;
+
+    if (tc_init(&ctx) != TC_OK) return 1;
+    if (tc_dist_init(ctx, TC_DIST_GLOO, 3, rank, url, &dist) != TC_OK) {
+        tc_shutdown(ctx);
+        return 1;
+    }
+
+    char token = 'R';
+    if (write(ready_fd, &token, 1) != 1) rc = 1;
+
+    tc_diloco_config cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.inner_steps = 1;
+    cfg.outer_lr = 1.0f;
+    cfg.outer_optimizer = TC_DILOCO_OUTER_SGD;
+    cfg.compress = TC_DILOCO_COMPRESS_NONE;
+    cfg.async_overlap = true;
+    cfg.tolerate_dropouts = true;
+    cfg.quorum_floor = 2;
+
+    if (!rc && tc_diloco_init_ex(dist, &cfg, TC_DILOCO_CONFIG_V2_SIZE,
+                                 TC_DILOCO_CONFIG_ABI_VERSION_2, &d) != TC_OK) {
+        rc = 1;
+    }
+
+    if (!rc) {
+        fill_base(base, 0);
+        fill_delta(d0, 0, 0);
+        fill_delta(d1, 0, 1);
+        fill_delta(d2, 0, 2);
+        expected_committed_dense_3(base, d0, d1, d2, r1_want);
+        {
+            float d0_r2[N_ELEMS], d1_r2[N_ELEMS];
+            for (size_t i = 0; i < N_ELEMS; ++i) {
+                d0_r2[i] = (r1_want[i] + d0[i]) - r1_want[i];
+                d1_r2[i] = (r1_want[i] + d1[i]) - r1_want[i];
+            }
+            expected_committed_dense(r1_want, d0_r2, d1_r2, r2_want);
+        }
+        if (tc_buffer_alloc(ctx, N_ELEMS * sizeof(float), &theta) != TC_OK ||
+            tc_buffer_map(theta, (void**)&values) != TC_OK) {
+            rc = 1;
+        } else {
+            memcpy(values, base, sizeof(base));
+            if (tc_diloco_add_parameter(d, "p0", theta, N_ELEMS,
+                                        TC_DTYPE_F32) != TC_OK) {
+                rc = 1;
+            }
+        }
+    }
+
+    if (!rc) {
+        char go = 0;
+        if (read(go_fd, &go, 1) != 1) rc = 1;
+    }
+
+    /* Round 1 local drift and inner steps. */
+    const int my_w = (rank == 1) ? W_PEER : W_DOOMED;
+    if (!rc) {
+        const float* my_d = (rank == 1) ? d1 : d2;
+        for (size_t i = 0; i < N_ELEMS; ++i) {
+            values[i] = base[i] + my_d[i];
+        }
+        for (int s = 0; s < my_w; ++s) {
+            bool pending = false;
+            if (tc_diloco_step(d, &pending) != TC_OK) { rc = 1; break; }
+        }
+    }
+    if (!rc && tc_diloco_apply_outer(d) != TC_OK) rc = 1;
+
+    if (rank == 2) {
+        /* Let the async worker flush the single-param Round 1 request into
+         * rank 0's receive buffer while rank 1 is still held, then exit before
+         * reading the broadcast reply so rank 0 hits stop_elastic_peer(). */
+        usleep(80000);
+        char sent = 'S';
+        (void)write(sent_fd, &sent, 1);
+        _exit(0);
+    }
+
+    /* Rank 1: commit Round 1 and verify full 3-rank consensus. */
+    if (!rc) {
+        if (tc_diloco_async_wait(d) != TC_OK ||
+            tc_diloco_async_commit(d) != TC_OK) {
+            rc = 1;
+        }
+    }
+    if (!rc) {
+        tc_diloco_round_membership m;
+        memset(&m, 0, sizeof(m));
+        if (tc_diloco_outer_steps_completed(d) != 1 ||
+            tc_diloco_round_membership_get(d, &m, sizeof(m)) != TC_OK ||
+            m.arrived_ranks != 3 || m.dropped_ranks != 0 ||
+            m.arrived_mask != 0x7u || m.dropped_mask != 0u ||
+            m.outcome != TC_DILOCO_ROUND_COMPLETE ||
+            m.topology_epoch != 0) {
+            rc = 1;
+        }
+        for (size_t i = 0; !rc && i < N_ELEMS; ++i) {
+            if (memcmp(&values[i], &r1_want[i], sizeof(float)) != 0) {
+                rc = 1;
+                break;
+            }
+        }
+    }
+
+    /* Round 2: rank 1 and anchor must both negotiate rank 2's drop cleanly
+     * with identical epoch, masks, and bitwise-identical weights. */
+    if (!rc) {
+        for (size_t i = 0; i < N_ELEMS; ++i) {
+            values[i] = r1_want[i] + d1[i];
+        }
+        for (int s = 0; s < W_PEER; ++s) {
+            bool pending = false;
+            if (tc_diloco_step(d, &pending) != TC_OK) { rc = 1; break; }
+        }
+    }
+    if (!rc && (tc_diloco_apply_outer(d) != TC_OK ||
+                tc_diloco_async_wait(d) != TC_OK ||
+                tc_diloco_async_commit(d) != TC_OK)) {
+        rc = 1;
+    }
+    if (!rc) {
+        tc_diloco_round_membership m;
+        memset(&m, 0, sizeof(m));
+        if (tc_diloco_outer_steps_completed(d) != 2 ||
+            tc_diloco_round_membership_get(d, &m, sizeof(m)) != TC_OK ||
+            m.arrived_ranks != 2 || m.dropped_ranks != 1 ||
+            m.arrived_mask != 0x3u || m.dropped_mask != 0x4u ||
+            m.outcome != TC_DILOCO_ROUND_TOLERATED_DROP ||
+            m.topology_epoch != 1 ||
+            m.inner_step_weight_total != (W_ANCHOR + W_PEER)) {
+            rc = 1;
+        }
+        for (size_t i = 0; !rc && i < N_ELEMS; ++i) {
+            if (memcmp(&values[i], &r2_want[i], sizeof(float)) != 0) {
+                rc = 1;
+                break;
+            }
+        }
+    }
+
+    if (d) tc_diloco_finalize(d);
+    if (theta) tc_buffer_free(ctx, theta);
+    if (dist) tc_dist_finalize(dist);
+    tc_shutdown(ctx);
+    return rc;
+}
+
+static int scenario_run_late_write_drop(void) {
+    const char* name = "late-write-drop";
+    const int port = reserve_loopback_port();
+    if (port <= 0) {
+        fprintf(stderr, "diloco_dropout[%s]: SKIP: no loopback port\n", name);
+        return SKIP_RC;
+    }
+    char url[96];
+    snprintf(url, sizeof(url), "gloo+tcp://127.0.0.1:%d", port);
+
+    int ready_pipe[2], r1_go[2], r2_go[2], r2_sent[2];
+    if (pipe(ready_pipe) != 0 || pipe(r1_go) != 0 ||
+        pipe(r2_go) != 0 || pipe(r2_sent) != 0) {
+        return fail(name, "pipe");
+    }
+
+    pid_t peer1 = fork();
+    if (peer1 < 0) return fail(name, "fork peer1");
+    if (peer1 == 0) {
+        alarm(90);
+        close(ready_pipe[0]); close(r1_go[1]);
+        close(r2_go[0]); close(r2_go[1]); close(r2_sent[0]); close(r2_sent[1]);
+        usleep(60000);
+        _exit(run_late_write_peer(url, 1, ready_pipe[1], r1_go[0], -1));
+    }
+
+    pid_t peer2 = fork();
+    if (peer2 < 0) return fail(name, "fork peer2");
+    if (peer2 == 0) {
+        alarm(90);
+        close(ready_pipe[0]); close(r2_go[1]); close(r2_sent[0]);
+        close(r1_go[0]); close(r1_go[1]);
+        usleep(120000);
+        _exit(run_late_write_peer(url, 2, ready_pipe[1], r2_go[0], r2_sent[1]));
+    }
+
+    close(ready_pipe[1]); close(r1_go[0]); close(r2_go[0]); close(r2_sent[1]);
+
+    tc_context* ctx = NULL;
+    tc_dist_ctx* dist = NULL;
+    tc_diloco_ctx* d = NULL;
+    tc_buffer* theta = NULL;
+    float* values = NULL;
+    float base[N_ELEMS];
+    float d0[N_ELEMS];
+    float d1[N_ELEMS];
+    float d2[N_ELEMS];
+    float r1_want[N_ELEMS];
+    float r2_want[N_ELEMS];
+    int rc = 0;
+
+    if (tc_init(&ctx) != TC_OK) rc |= fail(name, "tc_init");
+    if (!rc && tc_dist_init(ctx, TC_DIST_GLOO, 3, 0, url, &dist) != TC_OK) {
+        rc |= fail(name, "tc_dist_init");
+    }
+
+    for (int i = 0; !rc && i < 2; ++i) {
+        char token = 0;
+        if (read(ready_pipe[0], &token, 1) != 1) rc |= fail(name, "ready sync");
+    }
+
+    tc_diloco_config cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.inner_steps = 1;
+    cfg.outer_lr = 1.0f;
+    cfg.outer_optimizer = TC_DILOCO_OUTER_SGD;
+    cfg.compress = TC_DILOCO_COMPRESS_NONE;
+    cfg.async_overlap = true;
+    cfg.tolerate_dropouts = true;
+    cfg.quorum_floor = 2;
+
+    if (!rc && tc_diloco_init_ex(dist, &cfg, TC_DILOCO_CONFIG_V2_SIZE,
+                                 TC_DILOCO_CONFIG_ABI_VERSION_2, &d) != TC_OK) {
+        rc |= fail(name, "tc_diloco_init_ex");
+    }
+
+    if (!rc) {
+        fill_base(base, 0);
+        fill_delta(d0, 0, 0);
+        fill_delta(d1, 0, 1);
+        fill_delta(d2, 0, 2);
+        expected_committed_dense_3(base, d0, d1, d2, r1_want);
+        {
+            float d0_r2[N_ELEMS], d1_r2[N_ELEMS];
+            for (size_t i = 0; i < N_ELEMS; ++i) {
+                d0_r2[i] = (r1_want[i] + d0[i]) - r1_want[i];
+                d1_r2[i] = (r1_want[i] + d1[i]) - r1_want[i];
+            }
+            expected_committed_dense(r1_want, d0_r2, d1_r2, r2_want);
+        }
+        if (tc_buffer_alloc(ctx, N_ELEMS * sizeof(float), &theta) != TC_OK ||
+            tc_buffer_map(theta, (void**)&values) != TC_OK) {
+            rc |= fail(name, "alloc/map");
+        } else {
+            memcpy(values, base, sizeof(base));
+            if (tc_diloco_add_parameter(d, "p0", theta, N_ELEMS,
+                                        TC_DTYPE_F32) != TC_OK) {
+                rc |= fail(name, "add_parameter");
+            }
+        }
+    }
+
+    /* Release rank 2 first so it queues its Round 1 request and exits before
+     * rank 0 and rank 1 run Round 1 broadcast. */
+    if (!rc) {
+        char go = 'G';
+        if (write(r2_go[1], &go, 1) != 1) rc |= fail(name, "release rank 2");
+        char sent = 0;
+        if (!rc && read(r2_sent[0], &sent, 1) != 1) {
+            rc |= fail(name, "wait rank 2 sent");
+        }
+        int st2 = 0;
+        (void)waitpid(peer2, &st2, 0);
+        if (!rc && write(r1_go[1], &go, 1) != 1) rc |= fail(name, "release rank 1");
+    }
+
+    /* Anchor Round 1. */
+    if (!rc) {
+        for (size_t i = 0; i < N_ELEMS; ++i) {
+            values[i] = base[i] + d0[i];
+        }
+        for (int s = 0; s < W_ANCHOR; ++s) {
+            bool pending = false;
+            if (tc_diloco_step(d, &pending) != TC_OK) { rc |= fail(name, "r1 step"); break; }
+        }
+    }
+    if (!rc && (tc_diloco_apply_outer(d) != TC_OK ||
+                tc_diloco_async_wait(d) != TC_OK ||
+                tc_diloco_async_commit(d) != TC_OK)) {
+        rc |= fail(name, "anchor Round 1 commit");
+    }
+    if (!rc) {
+        tc_diloco_round_membership m;
+        memset(&m, 0, sizeof(m));
+        if (tc_diloco_outer_steps_completed(d) != 1 ||
+            tc_diloco_round_membership_get(d, &m, sizeof(m)) != TC_OK ||
+            m.arrived_ranks != 3 || m.dropped_ranks != 0 ||
+            m.arrived_mask != 0x7u || m.dropped_mask != 0u ||
+            m.outcome != TC_DILOCO_ROUND_COMPLETE ||
+            m.topology_epoch != 0) {
+            rc |= fail(name, "anchor Round 1 membership/epoch diverged");
+        }
+        for (size_t i = 0; !rc && i < N_ELEMS; ++i) {
+            if (memcmp(&values[i], &r1_want[i], sizeof(float)) != 0) {
+                rc |= fail(name, "anchor Round 1 weights mismatch");
+                break;
+            }
+        }
+    }
+
+    /* Anchor Round 2: must cleanly drop rank 2 in lockstep with rank 1. */
+    if (!rc) {
+        for (size_t i = 0; i < N_ELEMS; ++i) {
+            values[i] = r1_want[i] + d0[i];
+        }
+        for (int s = 0; s < W_ANCHOR; ++s) {
+            bool pending = false;
+            if (tc_diloco_step(d, &pending) != TC_OK) { rc |= fail(name, "r2 step"); break; }
+        }
+    }
+    if (!rc && (tc_diloco_apply_outer(d) != TC_OK ||
+                tc_diloco_async_wait(d) != TC_OK ||
+                tc_diloco_async_commit(d) != TC_OK)) {
+        rc |= fail(name, "anchor Round 2 commit");
+    }
+    if (!rc) {
+        tc_diloco_round_membership m;
+        memset(&m, 0, sizeof(m));
+        if (tc_diloco_outer_steps_completed(d) != 2 ||
+            tc_diloco_round_membership_get(d, &m, sizeof(m)) != TC_OK ||
+            m.arrived_ranks != 2 || m.dropped_ranks != 1 ||
+            m.arrived_mask != 0x3u || m.dropped_mask != 0x4u ||
+            m.outcome != TC_DILOCO_ROUND_TOLERATED_DROP ||
+            m.topology_epoch != 1 ||
+            m.inner_step_weight_total != (W_ANCHOR + W_PEER)) {
+            rc |= fail(name, "anchor Round 2 membership/epoch mismatch");
+        }
+        for (size_t i = 0; !rc && i < N_ELEMS; ++i) {
+            if (memcmp(&values[i], &r2_want[i], sizeof(float)) != 0) {
+                rc |= fail(name, "anchor Round 2 weights mismatch");
+                break;
+            }
+        }
+    }
+
+    if (d) {
+        if (!rc) {
+            if (tc_diloco_finalize(d) != TC_OK) rc |= fail(name, "finalize");
+        } else {
+            (void)tc_diloco_async_commit(d);
+            (void)tc_diloco_finalize(d);
+        }
+    }
+    if (theta) tc_buffer_free(ctx, theta);
+    if (dist) tc_dist_finalize(dist);
+    if (ctx) tc_shutdown(ctx);
+
+    int st1 = 0;
+    if (waitpid(peer1, &st1, 0) < 0 || !WIFEXITED(st1) || WEXITSTATUS(st1) != 0) {
+        rc |= fail(name, "surviving peer 1 failed or disagreed across rounds");
+    }
+    close(ready_pipe[0]); close(r1_go[1]); close(r2_go[1]); close(r2_sent[0]);
+    return rc ? 1 : 0;
+}
+
 int main(void) {
     const scenario scenarios[] = {
         /* The old contract, still enforced. */
@@ -950,7 +1338,30 @@ int main(void) {
         }
     }
 
-    if (!rc && skipped == (int)scenario_count) {
+    /* Dedicated 3-rank late result-write failure + Round 2 survivor convergence. */
+    {
+        const pid_t child = fork();
+        if (child < 0) return fail("driver", "fork late-write-drop");
+        if (child == 0) {
+            alarm(90);
+            _exit(scenario_run_late_write_drop());
+        }
+        int status = 0;
+        if (waitpid(child, &status, 0) < 0 || !WIFEXITED(status)) {
+            rc |= fail("late-write-drop", "scenario did not exit");
+        } else {
+            const int scenario_rc = WEXITSTATUS(status);
+            if (scenario_rc == SKIP_RC) {
+                ++skipped;
+            } else if (scenario_rc != 0) {
+                rc = 1;
+            } else {
+                printf("diloco_dropout[late-write-drop]: OK\n");
+            }
+        }
+    }
+
+    if (!rc && skipped == (int)scenario_count + 1) {
         printf("diloco_dropout: SKIP\n");
         return SKIP_RC;
     }

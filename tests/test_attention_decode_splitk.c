@@ -39,6 +39,7 @@
  */
 #include <math.h>
 #include <pthread.h>
+#include "../lib/ops/attention_decode_internal.h"
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -664,7 +665,27 @@ static void print_tally(FILE* f, const char* name, const tally_t* t, int want_di
             name, t->cases, t->elems, t->diff, pass ? "true" : "false", json_last ? "" : ",");
 }
 
+/* Exercise the pure range check without dispatching a kernel or accessing a KV cache. */
+static int check_page_extents(void) {
+    tc_attention_decode_desc d = {0};
+    d.head_dim = 128;
+    d.kv_format = TC_KV_F16;
+    d.num_rows = d.num_kv_heads = 1;
+    d.max_ctx_len = d.block_size = 8;
+    d.max_blocks_per_seq = 1;
+    const int32_t length = 8;
+    const int32_t page = 1;
+    const size_t two_pages = 2u * 8u * 128u * sizeof(uint16_t);
+    if (tc_attention_decode_check_pages(&d, &page, 1, NULL, &length, two_pages) != TC_OK ||
+        tc_attention_decode_check_pages(&d, &page, 1, NULL, &length, two_pages - 1) != TC_ERR_INVALID_SHAPE ||
+        tc_attention_decode_check_pages(&d, &page, 0, NULL, &length, two_pages) != TC_ERR_INVALID_SHAPE)
+        return 1;
+    d.kv_block_stride_bytes = UINT64_MAX;
+    return tc_attention_decode_check_pages(&d, &page, 1, NULL, &length, two_pages) != TC_ERR_INVALID_SHAPE;
+}
+
 int main(void) {
+    if (check_page_extents()) { fputs("KV page extent checks failed\n", stderr); return 1; }
     tc_status_t s = tc_init(&g_ctx);
     if (s != TC_OK && s != TC_ERR_ALREADY_INITIALIZED) {
         fprintf(stderr, "tc_init failed: %s\n", tc_status_string(s));

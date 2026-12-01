@@ -184,6 +184,30 @@ fn diloco_capability_contract_defaults_to_state_v2() {
 }
 
 #[test]
+fn diloco_config_v2_uses_sized_initializer() {
+    let config = tensorcore::ffi::TcDiLoCoConfig {
+        inner_steps: 1,
+        outer_lr: 1.0,
+        outer_momentum: 0.9,
+        outer_beta2: 0.999,
+        outer_eps: 1e-8,
+        outer_optimizer: tensorcore::ffi::TC_DILOCO_OUTER_SGD,
+        compress: tensorcore::ffi::TC_DILOCO_COMPRESS_NONE,
+        async_overlap: 0,
+        tolerate_dropouts: 0,
+        quorum_floor: 1,
+    };
+    let mut diloco = std::ptr::null_mut();
+    let status = unsafe {
+        tensorcore::ffi::tc_diloco_init_current(
+            std::ptr::null_mut(), &config, &mut diloco)
+    };
+    assert_eq!(status, tensorcore::ffi::TC_OK);
+    assert!(!diloco.is_null());
+    unsafe { tensorcore::ffi::tc_diloco_finalize(diloco) };
+}
+
+#[test]
 fn runtime_gemm_dtype_capability_bits_are_distinct() {
     let mask = tensorcore::ffi::TC_CAPABILITY_GEMM_F32
         | tensorcore::ffi::TC_CAPABILITY_GEMM_F16

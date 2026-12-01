@@ -125,7 +125,12 @@ kernel void tc_flash_attention_f16_d128(
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     const uint Tc = (seq_kv + FA128_BC - 1) / FA128_BC;
-    for (uint jblk = 0; jblk < Tc; ++jblk) {
+    // A tile ending before row0 - window_size is masked for every query here.
+    uint first_block = 0;
+    if (g128_use_window && row0 > window_size) {
+        first_block = (row0 - window_size) / FA128_BC;
+    }
+    for (uint jblk = first_block; jblk < Tc; ++jblk) {
         const uint kv_col0 = jblk * FA128_BC;
         if (g128_causal && (kv_col0 > row0 + FA128_BR - 1)) break;
 
@@ -167,16 +172,15 @@ kernel void tc_flash_attention_f16_d128(
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        if (g128_causal || g128_use_window || g128_use_alibi || softmax_scale != 1.0f) {
+        if (g128_causal || g128_use_window || g128_use_alibi || softmax_scale != 1.0f ||
+            seq_kv - kv_col0 < FA128_BC) {
             for (uint idx = tid; idx < FA128_BR * FA128_BC; idx += FA128_THREADS) {
                 const uint r = idx / FA128_BC;
                 const uint c = idx % FA128_BC;
                 float v = sS[r * FA128_BC + c] * softmax_scale;
                 const uint gq = row0 + r;
                 const uint gk = kv_col0 + c;
-                if (g128_causal) {
-                    if (gk > gq) v = -INFINITY;
-                }
+                if (gk >= seq_kv || (g128_causal && gk > gq)) v = -INFINITY;
                 if (g128_use_window && gq > gk + window_size) v = -INFINITY;
                 if (g128_use_alibi && v > -1e30f) {
                     const float alibi_slope = alibi_slopes[head_idx];

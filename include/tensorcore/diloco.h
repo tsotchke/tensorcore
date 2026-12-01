@@ -75,6 +75,9 @@ typedef enum {
     TC_DILOCO_OUTER_ADAM         = 2,   /* Adam on the parameter delta */
 } tc_diloco_outer_optimizer_t;
 
+/* Configuration ABI v1 ends at tolerate_dropouts and is exactly 32 bytes on
+ * the supported C ABIs.  Keep this type available for callers that embed the
+ * old configuration in a fixed-size allocation. */
 typedef struct {
     int                          inner_steps;       /* K: inner SGD steps between outer syncs */
     float                        outer_lr;          /* outer-optimizer learning rate */
@@ -90,12 +93,32 @@ typedef struct {
      * the lost peer under a new topology epoch, and commits the
      * inner-step-weighted average of the deltas that arrived. */
     bool                         tolerate_dropouts;
+} tc_diloco_config_v1;
+
+/* Current configuration.  Fields are append-only; quorum_floor was added in
+ * ABI v2 and must be passed through tc_diloco_init_ex. */
+typedef struct {
+    int                          inner_steps;
+    float                        outer_lr;
+    float                        outer_momentum;
+    float                        outer_beta2;
+    float                        outer_eps;
+    tc_diloco_outer_optimizer_t  outer_optimizer;
+    tc_diloco_compress_t         compress;
+    bool                         async_overlap;
+    bool                         tolerate_dropouts;
     /* Minimum surviving ranks, counted including the anchor, that a
      * dropout-tolerant round needs before it is allowed to move the weights.
      * 0 selects the default TC_DILOCO_QUORUM_FLOOR_DEFAULT (anchor plus one).
      * Ignored unless tolerate_dropouts is true. */
     int                          quorum_floor;
 } tc_diloco_config;
+
+#define TC_DILOCO_CONFIG_ABI_VERSION_1 UINT32_C(1)
+#define TC_DILOCO_CONFIG_ABI_VERSION_2 UINT32_C(2)
+#define TC_DILOCO_CONFIG_ABI_VERSION_CURRENT TC_DILOCO_CONFIG_ABI_VERSION_2
+#define TC_DILOCO_CONFIG_V1_SIZE ((size_t)sizeof(tc_diloco_config_v1))
+#define TC_DILOCO_CONFIG_V2_SIZE ((size_t)sizeof(tc_diloco_config))
 
 /* Default quorum floor: the anchor plus one other rank. A round with fewer
  * survivors refuses to commit rather than let a nearly empty cohort move the
@@ -112,6 +135,14 @@ typedef struct {
 tc_status_t tc_diloco_init(tc_dist_ctx*               dist_ctx,
                            const tc_diloco_config*    cfg,
                            tc_diloco_ctx**            out);
+
+/* Size/versioned initializer.  The runtime copies only cfg_size bytes, so a
+ * v1 (32-byte) caller is safe even when linked to a newer runtime. */
+tc_status_t tc_diloco_init_ex(tc_dist_ctx*    dist_ctx,
+                              const void*     cfg,
+                              size_t          cfg_size,
+                              uint32_t        cfg_abi_version,
+                              tc_diloco_ctx** out);
 
 /* Destroy an idle context. If an async result is READY or FAILED, finalize
  * returns TC_ERR_BUSY or the worker error without destroying the context;
