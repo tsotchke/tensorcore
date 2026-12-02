@@ -1,6 +1,6 @@
 # Attention
 
-TensorCore ships four attention paths, all with an fp32 accumulation
+TensorCore provides four attention paths, all with an fp32 accumulation
 contract:
 
 | Path | Entry point | Use case | Backend |
@@ -11,14 +11,15 @@ contract:
 | **GLC-UNI1 mixed-precision paged decode (bitwise)** | `tc_glc_kv_decode_splitk` | long-context decode over 5-format quantized KV | CUDA `sm_80`–`sm_120` + CPU ref |
 
 `tc_attention_forward` is FlashAttention-2 forward fused into a single
-Metal kernel: `Q @ K^T`, scaled softmax with optional bias, `P @ V`, all
-accumulated in fp32 on-chip, output written once. `tc_attention_backward`
-is the LSE-saved backward pass. Both were substantially rewritten for
-v0.2.0 — see [v0.2.0 forward](#v020-forward-the-pipelined-q-in-registers-rewrite)
-and [v0.2.0 backward](#v020-backward-so-free-aliased-dp).
+Metal kernel that computes `Q @ K^T`, applies a scaled softmax with
+optional bias, and computes `P @ V`, accumulating in fp32 on-chip and
+writing the output once. `tc_attention_backward` is the LSE-saved
+backward pass. Both were substantially rewritten for v0.2.0, as described
+in [v0.2.0 forward](#v020-forward-rewrite-with-q-in-registers) and
+[v0.2.0 backward](#v020-backward-pass-without-so-and-with-aliased-dp).
 
-The descriptor exposes the modern transformer feature set: causal mask,
-GQA / MQA, sliding window, ALiBi positional bias, LSE save for training.
+The descriptor exposes a causal mask, GQA / MQA, a sliding window, ALiBi
+positional bias, and LSE save for training.
 
 ## Surface
 
@@ -53,10 +54,11 @@ dO  : same shape as O                      fp16
 dQ/dK/dV: same shapes as Q/K/V             fp16
 ```
 
-Shape and dtype validation is up front: `kv_heads` must divide `heads`,
-`window_size` must be non-negative, and only `(io=F16, accum=F32)` with
-`head_dim ∈ {64, 128}` resolves to a kernel — anything else returns
-`TC_ERR_UNSUPPORTED_DTYPE` rather than silently falling back.
+Shape and dtype validation runs before dispatch. `kv_heads` must divide
+`heads`, `window_size` must be non-negative, and only
+`(io=F16, accum=F32)` with `head_dim ∈ {64, 128}` resolves to a kernel.
+Any other combination returns `TC_ERR_UNSUPPORTED_DTYPE`, with no fallback
+path.
 
 ## Math
 
@@ -73,15 +75,15 @@ O[i, :] = sum_j P[i, j] * V[j]
 LSE[i]  = log(sum_j exp(S[i, j]))      (if return_lse)
 ```
 
-Internally the kernels work in base 2: the scale is pre-multiplied by
-`log2(e)` and every exponential is the hardware `exp2` instruction rather
-than `exp`. The saved LSE is converted back to natural log on store
+Internally the kernels work in base 2, meaning that the scale is
+pre-multiplied by `log2(e)` and every exponential is the hardware `exp2`
+instruction. The saved LSE is converted back to natural log on store
 (`m * ln2 + log(l)`), so the externally visible convention is unchanged
 and remains interchangeable with reference implementations.
 
-The backward uses the LSE-saved scheme: recomputes `P` from
-`exp2(S * scale_log2 - LSE_log2)` (numerically safe since LSE is
-row-max-shifted), then computes `dQ`, `dK`, `dV`.
+The backward pass uses the LSE-saved scheme, recomputing `P` from
+`exp2(S * scale_log2 - LSE_log2)`, which is numerically safe because LSE
+is row-max-shifted, and then computing `dQ`, `dK`, and `dV`.
 
 ## Kernels
 
@@ -91,28 +93,28 @@ row-max-shifted), then computes `dQ`, `dK`, `dV`.
 | `flash_attention_d128.metal` | 128 | forward | 32 × 32 | WM=4, WN=2 → 8 / 256 | 24.4 KB | Apple7+ |
 | `flash_attention_backward.metal` | 64 | backward | 32 × 32 | WM=2, WN=2 → 4 / 128 | ~22 KB | Apple7+ |
 | `flash_attention_backward_d128.metal` | 128 | backward | 16 × 16 | WM=2, WN=2 → 4 / 128 | ~18.5 KB | Apple7+ |
-| `attention_decode_splitk.metal` | 128 / 256 | decode | M=1..8 rows × `split_tokens` | — | — | Apple7+ |
-| `tensorops_flash_attention.metal` | 64 / 128 | forward scaffold | 64 × 64 (`mpp::tensor_ops`) | — | — | M5 / Apple10 + SDK 26+ |
+| `attention_decode_splitk.metal` | 128 / 256 | decode | M=1..8 rows × `split_tokens` | n/a | n/a | Apple7+ |
+| `tensorops_flash_attention.metal` | 64 / 128 | forward scaffold | 64 × 64 (`mpp::tensor_ops`) | n/a | n/a | M5 / Apple10 + SDK 26+ |
 
-The M5 `tensor_ops` scaffold is a forward-looking path and is **not** part
-of the v0.2.0 qualified set — Apple M5 (`Apple10`, Metal 4 TensorOps)
+The M5 `tensor_ops` scaffold is a forward-looking path outside the v0.2.0
+qualified set, because Apple M5 (`Apple10`, Metal 4 TensorOps)
 qualification requires a dedicated host run on that target
 ([v0.2.0 release notes](releases/0.2.0.md)).
 
-## v0.2.0 forward: the pipelined Q-in-registers rewrite
+## v0.2.0 Forward Rewrite With Q in Registers
 
 The v0.1 forward loaded `Q` from threadgroup memory on every KV iteration,
 had no DMA overlap, and ran D=128 at a 16 × 16 tile that left the matrix
-units starved. v0.2.0 replaces all three.
+units starved. v0.2.0 changes all three of those properties.
 
-### 1. Q lives permanently in registers
+### 1. Q Held Permanently in Registers
 
 Each simdgroup hoists its slice of `Q` into `simdgroup_matrix<half,8,8>`
 fragments **once**, in the prologue, and keeps them there for the entire
 KV loop:
 
-- D=64 — `q_frag[8]`: 8 rows × 64 columns per simdgroup = 8 fragments.
-- D=128 — `q_frag[16]`: 8 rows × 128 columns per simdgroup = 16 fragments.
+- D=64: `q_frag[8]`, 8 rows × 64 columns per simdgroup = 8 fragments.
+- D=128: `q_frag[16]`, 8 rows × 128 columns per simdgroup = 16 fragments.
 
 ```metal
 simdgroup_matrix<half, 8, 8> q_frag[FA_TN_O];
@@ -122,13 +124,12 @@ for (uint kk = 0; kk < FA_TN_O; ++kk) {
 }
 ```
 
-This eliminates **100 % of `sQ` threadgroup loads** inside the loop. It
-also pays a second dividend: `Q` is staged through the buffer that will
-become `sV`, so once the fragments are resident the 4 KB (D=64) / 8 KB
-(D=128) `sQ` slot is *free*. That reclaimed slot is exactly what makes
-dual-DMA possible.
+This removes all `sQ` threadgroup loads inside the loop. `Q` is staged
+through the buffer that becomes `sV`, so once the fragments are resident
+the `sQ` slot, 4 KB at D=64 and 8 KB at D=128, is released, and that
+reclaimed slot is what admits dual-DMA.
 
-### 2. Dual-DMA sK / sV overlap
+### 2. Dual-DMA sK / sV Overlap
 
 With `sK` and `sV` now separate buffers, each loop iteration runs two
 independent async copies against compute:
@@ -142,12 +143,12 @@ Copies go through `tc::simdgroup_event::async_copy` (see
 `kernels/metal/metal_simdgroup_event.h`) and are issued by simdgroup 0 at
 D=64, and split across simdgroups 0 and 1 as two 64-column halves at
 D=128. `K[first_block]` is primed in the prologue so the steady state is
-reached on the first iteration. Partial (ragged) tiles fall back to
-vectorized `half4` cooperative loads — `coop_load_d64_h4` /
-`coop_load_d128_h4` — which index with shifts and masks only, no integer
-division or modulo.
+reached on the first iteration. Partial (ragged) tiles fall back to the
+vectorized `half4` cooperative loads `coop_load_d64_h4` and
+`coop_load_d128_h4`, which index with shifts and masks only, without
+integer division or modulo.
 
-### 3. In-register diag(alpha) rescale on the matrix unit
+### 3. In-Register diag(alpha) Rescale on the Matrix Unit
 
 FlashAttention's online softmax must rescale the accumulator by
 `alpha = exp2(m_prev - m_new)` whenever the running row max moves. v0.1
@@ -165,11 +166,11 @@ for (uint j = 0; j < FA_TN_O; ++j) {
 }
 ```
 
-The whole block is also guarded by `any_rescale`, so iterations where no
-row max moved skip it entirely — and the first tile of every block never
-needs it by construction.
+The whole block is guarded by `any_rescale`, so iterations where no row
+max moved skip it entirely. The first tile of every block never needs it
+by construction.
 
-### 4. Branchless interior softmax fast path
+### 4. Branchless Interior Softmax Fast Path
 
 The softmax step is split into two code paths chosen by one predicate:
 
@@ -180,31 +181,35 @@ const bool interior = full_kv && !g_use_window && !g_use_alibi &&
 
 An *interior* tile is fully in-bounds and strictly below the causal
 diagonal, so no element of it can ever be masked. For such tiles the
-kernel runs a `#pragma unroll`'d loop with **no per-element predicates at
-all** — just `simd_max`, `exp2`, `simd_sum` fused into the online update.
-For a causal prefill this is better than 99 % of tiles; only the diagonal
-tile and the ragged last tile take the masked path.
+kernel runs a `#pragma unroll`'d loop with no per-element predicates,
+using only `simd_max`, `exp2`, and `simd_sum` fused into the online
+update. In a causal prefill only the diagonal tile of each row block and
+the ragged last tile take the masked path, which is approximately
+`2 / (Tc + 1)` of the iterated tiles for `Tc = seq_kv / FA_BC` key
+blocks, or about 1.6 % at `seq_kv = 4096` with `FA_BC = 32`.
 
 The masked path is the only place that evaluates the causal, window, and
-ALiBi conditions, which is also where two v0.1 bugs were fixed (below).
+ALiBi conditions, and is where the two v0.1 bugs described in §6 were
+fixed.
 
-### 5. Zero-spill 32 × 32 at D=128 (WM=4, WN=2)
+### 5. Zero-Spill 32 × 32 at D=128 (WM=4, WN=2)
 
 D=128 forward moves from 16 × 16 / 4 simdgroups to **32 × 32 with WM=4,
 WN=2 → 8 simdgroups, 256 threads**, at 24.4 KB of threadgroup memory
-(under the 32 KB cap) and **no register spilling** — the `q_frag[16]` +
-`O_acc[8]` working set was sized against the register file, not just the
-TG budget. Per simdgroup: `FA128_TN_S = 2` score fragments and
-`FA128_TN_O = 8` output fragments, with rows split 4 per simdgroup-row.
+(under the 32 KB cap) and with no register spilling, because the
+`q_frag[16]` and `O_acc[8]` working set was sized against the register
+file as well as the threadgroup budget. Each simdgroup holds
+`FA128_TN_S = 2` score fragments and `FA128_TN_O = 8` output fragments,
+with rows split 4 per simdgroup-row.
 
 D=64 stays at 32 × 32 with WM=4, WN=1 → 4 simdgroups, 128 threads, and at
 15.4 KB fits **two threadgroups per core** (≤ 16 KB), doubling latency
 hiding.
 
-### 6. Sliding-window tile pruning and the last-tile mask fix
+### 6. Sliding-Window Tile Pruning and the Last-Tile Mask Fix
 
-Two correctness-and-work fixes, both visible in the block-range
-computation:
+The block-range computation applies the window pruning and the causal
+clamp:
 
 ```metal
 uint first_block = 0;
@@ -229,7 +234,7 @@ if (g_causal) {
   for padding columns before any other term is applied. The same guard
   protects the ragged `Q` rows on store (`gr < seq_q`).
 
-### Forward results — Apple M2 Ultra (Apple8)
+### Forward Results on Apple M2 Ultra (Apple8)
 
 `H=32, Sq=Sk=4096, causal, fp16 I/O, fp32 accumulation`:
 
@@ -238,12 +243,13 @@ if (g_causal) {
 | 64 | 19.7 ms | **7.23 ms** | **2.73×** | `2.60e-4` |
 | 128 | 41.0 ms | **12.87 ms** | **3.19×** | `2.62e-4` |
 
-Causal FLOPs ≈ `2 · B · H · S² · D`, so those times correspond to roughly
-**9.5 TFLOPS** at D=64 and **10.7 TFLOPS** at D=128, up from ~3.5 and
-~3.4 TFLOPS respectively.
+Causal FLOPs ≈ `2 · B · H · S² · D`, so at the shape above those times
+correspond to roughly **9.5 TFLOPS** at D=64 and **10.7 TFLOPS** at
+D=128, against approximately 3.5 and 3.4 TFLOPS for v0.1 at the same
+shape.
 
-Earlier-checkpoint sweep across shapes (D=64, causal, fp16), for scaling
-shape only:
+Earlier-checkpoint sweep across shapes (D=64, causal, fp16 I/O), reported
+for shape scaling only:
 
 | Shape | TFLOPS (v0.1 checkpoint) |
 |---|---:|
@@ -252,16 +258,17 @@ shape only:
 | B=1, H=16, S=4096, D=64 | 6.51 |
 | B=1, H=32, S=4096, D=64 | 7.07 |
 
-The fp32 accumulator path means accuracy does not degrade at long
-sequences; RMS-scaled error stays ≤ 1e-3 against an fp64 reference at
-S=4096. `bench/bench_attention.c` sweeps common transformer shapes and
+RMS-scaled error against an fp64 reference stays at or below 1e-3 at
+S=4096, which is consistent with the fp32 accumulator path holding
+accuracy at long sequences. `bench/bench_attention.c` sweeps common
+transformer shapes and
 reports median TFLOPS plus a tokens/sec equivalent.
 
-## v0.2.0 backward: sO-free, aliased dP
+## v0.2.0 Backward Pass Without sO and With Aliased dP
 
-The backward pass runs as two kernels — `tc_flash_attention_backward_dq`
-and `tc_flash_attention_backward_dk_dv` (plus their `_d128` variants) —
-and both were reworked for v0.2.0 at **D=64 and D=128**:
+The backward pass runs as two kernels, `tc_flash_attention_backward_dq`
+and `tc_flash_attention_backward_dk_dv`, plus their `_d128` variants.
+Both were reworked for v0.2.0 at D=64 and D=128:
 
 - **`sO` eliminated.** The backward needs
   `D_i = rowsum(dO ⊙ O)`. v0.1 staged the whole `O` tile in threadgroup
@@ -271,7 +278,7 @@ and both were reworked for v0.2.0 at **D=64 and D=128**:
   each lane accumulating in fp32 and finishing with `simd_sum`. That
   removes a 4 KB buffer outright.
 - **`sdP` aliased onto `sS`.** `dP` is only live after `S` has been
-  consumed, so it reuses the `sS` region — about 5 KB saved at D=64. The
+  consumed, so it reuses the `sS` region, saving about 5 KB at D=64. The
   fp32 epilogue scratch is aliased onto the same region
   (`threadgroup float* my = sS + sgid * 64;`).
 - **Vectorized `half4` cooperative loads** (`coop_load_bwd64_h4`,
@@ -280,13 +287,13 @@ and both were reworked for v0.2.0 at **D=64 and D=128**:
 - **Hardware `exp2`** for the `P` recompute, consistent with the forward's
   base-2 convention.
 - **`simdgroup_barrier` epilogues.** The `dQ` / `dK` / `dV` stores go
-  through per-simdgroup scratch slices, so the stronger
-  `threadgroup_barrier` is not required — only
-  `simdgroup_barrier(mem_flags::mem_threadgroup)`.
+  through per-simdgroup scratch slices, so
+  `simdgroup_barrier(mem_flags::mem_threadgroup)` suffices in place of the
+  stronger `threadgroup_barrier`.
 
 Net threadgroup-memory effect: **D=64 ~31 KB → ~22 KB**, **D=128 ~25 KB →
-~18.5 KB**. D=128 backward keeps the 16 × 16 tile; the 32 × 32 backward
-tile is future work ([ROADMAP.md](../ROADMAP.md)).
+~18.5 KB**. D=128 backward keeps the 16 × 16 tile, and the 32 × 32
+backward tile remains future work ([ROADMAP.md](../ROADMAP.md)).
 
 `tc_attention_backward` requires that the forward ran with
 `return_lse = true` (or that LSE was recomputed under the same
@@ -294,7 +301,7 @@ row-max-shifted convention). Tested by `tests/test_attention_backward.c`
 against a numerical-differences reference, validating `dQ`/`dK`/`dV` to
 ~3e-3 RMS-scaled error.
 
-## Function constants
+## Function Constants
 
 `flash_attention.metal` exposes:
 
@@ -310,12 +317,12 @@ backward kernels expose only `g_bw_causal` / `g_bw128_causal`.
 
 `lib/ops/attention.mm` caches one specialized pipeline per
 `(name, causal, return_lse, has_window, has_alibi)` key. There are 16
-possible forward combinations; in practice a workload touches 4–6. Note
-that `LSE`, `window_size`, and `alibi_slopes` are themselves declared
+possible forward combinations, of which a typical workload touches 4 to 6.
+`LSE`, `window_size`, and `alibi_slopes` are themselves declared
 `function_constant`-gated buffer arguments, so unused variants do not even
 bind them.
 
-## Causal masking
+## Causal Masking
 
 `causal = true` clamps each query to attend only to keys at positions
 `j ≤ i`. Whole K-blocks strictly above the diagonal are never iterated
@@ -323,10 +330,10 @@ bind them.
 everything below the diagonal takes the branchless interior path.
 
 When `seq_q != seq_kv` (cross-attention or a decode-step prefill), the
-mask uses absolute positions: query `i` attends to keys at
+mask uses absolute positions, so that query `i` attends to keys at
 `0..(seq_kv - seq_q + i)`.
 
-## GQA / MQA — Grouped-Query Attention
+## Grouped-Query and Multi-Query Attention (GQA / MQA)
 
 Set `kv_heads < heads`. The constraint is `heads % kv_heads == 0`. Each
 KV head is shared by `heads / kv_heads` query heads. Common configurations:
@@ -341,25 +348,25 @@ KV head is shared by `heads / kv_heads` query heads. Common configurations:
 | MQA (e.g. PaLM) | H | 1 | H:1 |
 
 The kernel reads K and V with the head index
-`h_kv = h * kv_heads / heads`. No replication, no extra memory, no extra
-dispatch.
+`h_kv = h * kv_heads / heads`, which requires no replication of K or V, no
+additional memory, and no additional dispatch.
 
-Validated by `tests/test_attention_correctness.c` with three GQA cases:
-MQA (1 KV head), GQA H/2, and GQA H=8/KV=2 at D=128.
+Validated by `tests/test_attention_correctness.c` with MQA (1 KV head),
+GQA at H/2, and GQA at H=8 / KV=2 with D=128.
 
-## Sliding-window attention
+## Sliding-Window Attention
 
 Set `window_size > 0`. Each query at position `i` attends only to keys
 within `[i - window_size + 1, i]`. Mistral 7B uses `window_size = 4096`.
 Combine freely with causal.
 
-As of v0.2.0 the window is a **tile-pruning** property, not just a mask:
+As of v0.2.0 the window prunes tiles in addition to masking scores.
 K-blocks entirely below the window are skipped via `first_block`
 (see [§6 above](#6-sliding-window-tile-pruning-and-the-last-tile-mask-fix)),
 and the residual boundary condition `gq > gk + window_size` is applied as
 a `-inf` offset in the masked score path.
 
-## ALiBi — Attention with Linear Biases
+## Attention with Linear Biases (ALiBi)
 
 Set `alibi_slopes` to a host fp32 array of length `heads`. The kernel
 applies:
@@ -372,23 +379,25 @@ Internally the slope is pre-scaled by `log2(e)` to match the base-2
 softmax, and the bias is added as `alibi_log2 * (gk - gq)`.
 
 `alibi_slopes` is read by the host at dispatch time and pushed into the
-encoder via `setBytes:`. No extra GPU memory needed. BLOOM and several
-open models use ALiBi instead of RoPE; combine freely with causal /
-window / GQA. Note that an ALiBi-enabled dispatch always takes the masked
-softmax path, since the bias is position-dependent on every element.
+encoder via `setBytes:`, which requires no additional GPU memory. BLOOM
+and several open models use ALiBi in place of RoPE, and ALiBi may be
+combined with causal masking, a window, and GQA. An ALiBi-enabled dispatch
+always takes the masked softmax path, because the bias is
+position-dependent on every element.
 
-## Paged Split-K decode attention (bitwise) — `attention_decode.h`
+## Paged Split-K Decode Attention (bitwise, `attention_decode.h`)
 
-`tc_attention_decode_splitk` is the decode-side op of the GeoRefine /
-MoThRA bitwise kernel family: M = 1..8 query rows (a speculative-verify
-pass) against a paged KV cache, binary32 accumulation, one rounding out. Q
-is bf16 or f32, O is bf16 or f32, and KV is bf16, IEEE f16, or GGML
-`block_q8_0` along head_dim (dequantized in registers as
-`bf16_rne(f32(d) * q)`). An optional f32 gate multiplies the output by a
-fixed-sequence sigmoid (the Qwen3.5/3.6 attention output gate). Head dims
-128 and 256, GQA groups up to 16.
+`tc_attention_decode_splitk` is the decode-side op of the GeoRefine and
+MoThRA bitwise kernel family, computing M = 1..8 query rows (a
+speculative-verify pass) against a paged KV cache with binary32
+accumulation and one rounding on output. Q is bf16 or f32, O is bf16 or
+f32, and KV is bf16, IEEE f16, or GGML `block_q8_0` along head_dim
+(dequantized in registers as `bf16_rne(f32(d) * q)`). An optional f32 gate
+multiplies the output by a fixed-sequence sigmoid (the Qwen3.5/3.6
+attention output gate). Supported head dimensions are 128 and 256, with
+GQA groups up to 16.
 
-The contract is bitwise, not a tolerance:
+The contract is bitwise equality:
 
 - keys are cut into fixed splits of `split_tokens` (default 256), a
   deployment constant that never depends on M or occupancy;
@@ -403,18 +412,19 @@ The contract is bitwise, not a tolerance:
   (`kernels/metal/tc_georefine_common.h`);
 - splits are combined in split order; the output is rounded to bf16 once.
 
-**M-invariance** is the property that makes this usable for speculative
-decoding and batched serving: the bits written for query row `m` are
-identical whether the call ran with M=1, M=4, or M=8. It follows from the
-fixed split size, zero atomics (each `(m, h, split)` partial gets its own
-workspace slot), and a strict-index-order reduction.
+**M-invariance** means that the bits written for query row `m` are
+identical whether the call ran with M=1, M=4, or M=8, which is what makes
+the kernel usable for speculative decoding and batched serving. It follows
+from the fixed split size, zero atomics (each `(m, h, split)` partial
+receives its own workspace slot), and a strict-index-order reduction.
 
 The Metal kernel (`kernels/metal/attention_decode_splitk.metal`, compiled
 with `-fno-fast-math -ffp-contract=off` via `STRICT_SOURCES`) and the CPU
 reference `tc_attention_decode_splitk_ref`
-(`lib/ops/attention_decode_ref.c`) share the arithmetic header. On the CPU
-it models the GPU's binary32 environment: DAZ/FTZ in add, sub, mul, fma
-and divide, canonical NaN, and Apple's `fmax`. The two are bitwise equal.
+(`lib/ops/attention_decode_ref.c`) share the arithmetic header. The
+reference models the GPU's binary32 environment on the CPU, covering
+DAZ/FTZ in add, sub, mul, fma and divide, canonical NaN, and Apple's
+`fmax`. The two are bitwise equal.
 
 `tests/test_attention_decode_splitk.c` gates: primitive conformance (G0),
 backend == reference (G1), M-invariance (G2), paging and stride invariance
@@ -442,85 +452,86 @@ cache `[kv_head][max_seq][head_dim]` maps to the descriptor as
 token stride = one row, head stride = `max_seq` rows (gate G3 runs that
 layout).
 
-### Heterogeneous mixed-precision KV decode (CUDA)
+### Heterogeneous Mixed-Precision KV Decode (CUDA)
 
-For long-context decode where KV capacity, not compute, is the binding
-constraint, v0.2.0 adds a second bitwise M-invariant decode family:
-**GLC-UNI1** (`include/tensorcore/glc_kv_decode.h`).
+For long-context decode in which KV capacity is the binding constraint,
+v0.2.0 adds a second bitwise M-invariant decode family, **GLC-UNI1**
+(`include/tensorcore/glc_kv_decode.h`).
 
-It extends the same determinism contract — fixed deployment
-`split_tokens`, zero atomics, strict-order split reduction — to a block
+It extends the same determinism contract (fixed deployment
+`split_tokens`, zero atomics, strict-order split reduction) to a block
 table whose pages each carry their own
-`(fmt_k_rope, fmt_k_nope, fmt_v)` descriptors drawn from **five formats**
-(`FP32`, `Q8_0`, `TQ4`, `TQ3`, `TQ2P5`), so attention sinks and hot pages
-stay high-precision while cold pages demote to 3- or 2.5-bit, with no host
-re-packing at decode time. It also provides `tc_glc_kv_compact_page()`,
-an **async in-VRAM page compaction** kernel that re-quantizes a page
-(`Q8_0 → TQ4 → TQ3 → TQ2P5`) on a caller-supplied `cudaStream_t` with zero
-host roundtrip.
+`(fmt_k_rope, fmt_k_nope, fmt_v)` descriptors drawn from the five formats
+`FP32`, `Q8_0`, `TQ4`, `TQ3`, and `TQ2P5`, so attention sinks and hot
+pages stay high-precision while cold pages demote to 3- or 2.5-bit, with
+no host re-packing at decode time. It also provides
+`tc_glc_kv_compact_page()`, an async in-VRAM page-compaction kernel that
+re-quantizes a page (`Q8_0 → TQ4 → TQ3 → TQ2P5`) on a caller-supplied
+`cudaStream_t` without a host roundtrip.
 
 Qualified on physical hardware across `sm_80`, `sm_86`, `sm_90`, and
 `sm_120` (0 differing bits for M=1 vs 4 vs 16; GPU-vs-CPU
 `max_diff = 5.960e-08`; compaction byte-identical to the CPU reference),
 plus the Apple M2 Ultra and Windows 11 CPU references.
 
-→ Full format tables, bit-packing, determinism flags, the C example, and
-the per-target parity receipts: **[docs/glc_kv_decode.md](glc_kv_decode.md)**.
+Format tables, bit-packing, determinism flags, the C example, and the
+per-target parity receipts are in
+[docs/glc_kv_decode.md](glc_kv_decode.md).
 
-## Threadgroup-memory budget
+## Threadgroup-Memory Budget
 
 Threadgroup memory is ~32 KB per threadgroup on M-series, and staying at
 or under 16 KB admits **two** threadgroups per core. The on-chip working
 set per CTA is `Br × Bc + Br × D + Bc × D` fp16 elements plus fp32
 accumulators and reductions. The v0.2.0 layouts:
 
-**Forward, D=64, Br=Bc=32 (`flash_attention.metal`) — 15.4 KB:**
+**Forward, D=64, Br=Bc=32 (`flash_attention.metal`), 15.4 KB:**
 
 | Region | Size | Note |
 |---|---:|---|
 | `sV` | 32 × 64 × 2 = 4 KB | stages `Q` in the prologue, then is `sV` |
-| `sK` | 32 × 64 × 2 = 4 KB | separate buffer → dual-DMA |
+| `sK` | 32 × 64 × 2 = 4 KB | separate buffer, enabling dual-DMA |
 | `sS` | 32 × 32 × 4 = 4 KB | fp32 scores |
 | `sP` | 32 × 32 × 2 = 2 KB | fp16 probabilities |
 | `m_row`/`l_row`/`alpha_row` | 3 × 32 × 4 = 384 B | online softmax state |
 | `sg_scratch` | 4 × 64 × 4 = 1 KB | diag(alpha) + epilogue |
 
-No `sQ` region exists at all — that is the point of the register hoist.
+No `sQ` region exists, because `Q` resides in registers.
 
-**Forward, D=128, Br=Bc=32 (`flash_attention_d128.metal`) — 24.4 KB:**
+**Forward, D=128, Br=Bc=32 (`flash_attention_d128.metal`), 24.4 KB:**
 same structure with `sK` and `sV` at 8 KB each, `sg_scratch` at 8 × 64 × 4
 = 2 KB, under the 32 KB cap with no register spill.
 
 **Backward:** ~22 KB at D=64 (32 × 32) and ~18.5 KB at D=128 (16 × 16),
 after removing `sO` and aliasing `sdP` + epilogue scratch onto `sS`.
 
-For reference, the v0.1 D=128 forward ran Br=Bc=16 at ~15 KB purely
-because D-proportional tiles dominate the budget; Br=Bc=64 at D=128 would
-need ~64 KB and remains out of reach.
+The v0.1 D=128 forward ran Br=Bc=16 at ~15 KB because D-proportional
+tiles dominate the budget. Br=Bc=64 at D=128 would need ~64 KB, which
+exceeds the 32 KB cap.
 
-## What's next
+## Future Work
 
 Tracked in [ROADMAP.md](../ROADMAP.md):
 
 - D=128 backward at the 32 × 32 tile, matching the forward.
 - Br=Bc=64 forward at D=64 on Apple9+ via further region aliasing.
 - Apple M5 (`Apple10`) Metal 4 `mpp::tensor_ops` forward
-  (`tensorops_flash_attention.metal`, 64 × 64 tiles) — scaffold landed,
+  (`tensorops_flash_attention.metal`, 64 × 64 tiles), scaffold present and
   pending qualification on physical M5 hardware.
 - Physical AMD ROCm/HIP qualification (`scripts/ci_amd_smoke.sh`).
 
-## Adding a new attention variant
+## Adding a New Attention Variant
 
-If you want to add a new score modifier (per-query bias matrix, relative
-position embedding, etc.):
+To add a new score modifier such as a per-query bias matrix or a relative
+position embedding:
 
 1. Add a function constant to `flash_attention.metal` (e.g.
    `g_use_my_bias [[function_constant(4)]]`) and the `g128_` twin in
    `flash_attention_d128.metal`.
 2. Add the score adjustment inside the **masked** softmax branch of the
    inner loop, branched on the constant. If the modifier can ever be
-   position-dependent, also exclude it from the `interior` predicate —
-   otherwise the fast path will skip it.
+   position-dependent, also exclude it from the `interior` predicate,
+   because otherwise the fast path will skip it.
 3. Add the corresponding field to `tc_attention_desc`, using the
    "`0`/`NULL` means not set" convention so the ABI does not break.
 4. Update `lib/ops/attention.mm` to wire the constant into the pipeline
