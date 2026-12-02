@@ -56,28 +56,33 @@ extern "C" void tc_su2_exp(float a, float b, float c, float* U) {
 
 extern "C" void tc_su2_log(const float* U, float* out_a, float* out_b, float* out_c) {
     /* U = cos θ · I + i sinc(θ) · (a σ_x + b σ_y + c σ_z).
-     * Re(U[0,0]) = cos θ; θ = acos(clamp(Re(U[0,0]), -1, 1)).
-     * From the off-diagonal terms:
-     *   Im(U[0,0]) = sinc · c       (since I and σ_z contributions to (0,0))
-     *   Re(U[0,1]) = sinc · b
-     *   Im(U[0,1]) = sinc · a
-     * Recover (a, b, c) by dividing by sinc(θ). */
-    const float u00r = U[0], u00i = U[1];
-    const float u01r = U[2], u01i = U[3];
-    float ct = u00r;
-    if (ct >  1.0f) ct =  1.0f;
-    if (ct < -1.0f) ct = -1.0f;
-    const float theta = std::acos(ct);
-    float inv_sinc;
-    if (theta < kSmallTheta) {
-        /* sinc(θ) ≈ 1 - θ²/6 → 1/sinc ≈ 1 + θ²/6. */
-        inv_sinc = 1.0f + theta * theta / 6.0f;
-    } else {
-        inv_sinc = theta / std::sin(theta);
+     * Use atan2(s, ct) with s = ||(u01i, u01r, u00i)|| to avoid 0/0 near both
+     * θ = 0 and θ = π. */
+    const double ct = (double)U[0];
+    const double va = (double)U[3]; /* Im(U[0,1]) */
+    const double vb = (double)U[2]; /* Re(U[0,1]) */
+    const double vc = (double)U[1]; /* Im(U[0,0]) */
+    const double s  = std::sqrt(va*va + vb*vb + vc*vc);
+    const double theta = std::atan2(s, ct);
+
+    if (s < 1e-7) {
+        if (ct >= 0.0) {
+            /* Near identity: θ ≈ s, sinc(θ) ≈ 1. */
+            *out_a = (float)va;
+            *out_b = (float)vb;
+            *out_c = (float)vc;
+        } else {
+            /* U ≈ -I (θ ≈ π): any unit axis yields exp(π u) = -I. */
+            *out_a = 3.14159265358979323846f;
+            *out_b = 0.0f;
+            *out_c = 0.0f;
+        }
+        return;
     }
-    *out_a = u01i * inv_sinc;
-    *out_b = u01r * inv_sinc;
-    *out_c = u00i * inv_sinc;
+    const double inv_sinc = theta / s;
+    *out_a = (float)(va * inv_sinc);
+    *out_b = (float)(vb * inv_sinc);
+    *out_c = (float)(vc * inv_sinc);
 }
 
 extern "C" void tc_su2_mul(const float* U, const float* V, float* out_UV) {
@@ -134,30 +139,66 @@ extern "C" void tc_so3_exp(float wx, float wy, float wz, float* R) {
 }
 
 extern "C" void tc_so3_log(const float* R, float* out_wx, float* out_wy, float* out_wz) {
-    /* θ = acos((tr(R) - 1) / 2). ω = θ/(2 sin θ) · (R - R^T) skew-sym vector. */
-    const float tr = R[0] + R[4] + R[8];
-    float ct = (tr - 1.0f) * 0.5f;
-    if (ct >  1.0f) ct =  1.0f;
-    if (ct < -1.0f) ct = -1.0f;
-    const float theta = std::acos(ct);
+    /* θ = atan2(s, ct) where 2*ct = tr(R) - 1 and 2*s = ||skew(R - R^T)||.
+     * Near θ = π, sin(θ) → 0 and R ≈ 2 u u^T - I; extract unit axis u from
+     * the largest diagonal entry of (R + I)/2 to avoid the 0/0 singularity. */
+    const double tr = (double)R[0] + (double)R[4] + (double)R[8];
+    double ct = (tr - 1.0) * 0.5;
+    if (ct >  1.0) ct =  1.0;
+    if (ct < -1.0) ct = -1.0;
 
-    /* Skew vector from R - R^T:
-     *   2 ω = (R[2,1] - R[1,2], R[0,2] - R[2,0], R[1,0] - R[0,1]). */
-    const float vx = R[7] - R[5];
-    const float vy = R[2] - R[6];
-    const float vz = R[3] - R[1];
+    const double vx = (double)R[7] - (double)R[5];
+    const double vy = (double)R[2] - (double)R[6];
+    const double vz = (double)R[3] - (double)R[1];
+    const double vnorm = std::sqrt(vx*vx + vy*vy + vz*vz); /* = 2 * sin(theta) */
+    const double theta = std::atan2(0.5 * vnorm, ct);
 
-    float scale;
-    if (theta < kSmallTheta) {
-        /* For small θ, R ≈ I + K with K = θ · K̂; (R - R^T)/2 = sin(θ)·K̂.
-         * In the limit, ω ≈ (R - R^T)/2 (sin θ / θ → 1, ratio → 1/2). */
-        scale = 0.5f;
-    } else {
-        scale = 0.5f * theta / std::sin(theta);
+    if (theta < 1e-6) {
+        const double scale = 0.5 * (1.0 + theta * theta / 6.0);
+        *out_wx = (float)(scale * vx);
+        *out_wy = (float)(scale * vy);
+        *out_wz = (float)(scale * vz);
+        return;
     }
-    *out_wx = scale * vx;
-    *out_wy = scale * vy;
-    *out_wz = scale * vz;
+
+    if (ct < -0.9999) {
+        /* Near θ = π: extract axis from largest diagonal of (R + I)/2. */
+        const double d0 = 0.5 * ((double)R[0] + 1.0);
+        const double d1 = 0.5 * ((double)R[4] + 1.0);
+        const double d2 = 0.5 * ((double)R[8] + 1.0);
+        double ux, uy, uz;
+        if (d0 >= d1 && d0 >= d2) {
+            ux = std::sqrt(d0 > 0.0 ? d0 : 0.0);
+            const double inv2u = (ux > 1e-12) ? (0.5 / ux) : 0.0;
+            uy = 0.5 * ((double)R[1] + (double)R[3]) * inv2u;
+            uz = 0.5 * ((double)R[2] + (double)R[6]) * inv2u;
+        } else if (d1 >= d0 && d1 >= d2) {
+            uy = std::sqrt(d1 > 0.0 ? d1 : 0.0);
+            const double inv2u = (uy > 1e-12) ? (0.5 / uy) : 0.0;
+            ux = 0.5 * ((double)R[1] + (double)R[3]) * inv2u;
+            uz = 0.5 * ((double)R[5] + (double)R[7]) * inv2u;
+        } else {
+            uz = std::sqrt(d2 > 0.0 ? d2 : 0.0);
+            const double inv2u = (uz > 1e-12) ? (0.5 / uz) : 0.0;
+            ux = 0.5 * ((double)R[2] + (double)R[6]) * inv2u;
+            uy = 0.5 * ((double)R[5] + (double)R[7]) * inv2u;
+        }
+        const double un = std::sqrt(ux*ux + uy*uy + uz*uz);
+        if (un > 1e-12) { ux /= un; uy /= un; uz /= un; }
+        /* Align sign with skew vector (vx, vy, vz) when non-negligible. */
+        if (ux * vx + uy * vy + uz * vz < 0.0) {
+            ux = -ux; uy = -uy; uz = -uz;
+        }
+        *out_wx = (float)(theta * ux);
+        *out_wy = (float)(theta * uy);
+        *out_wz = (float)(theta * uz);
+        return;
+    }
+
+    const double scale = theta / vnorm;
+    *out_wx = (float)(scale * vx);
+    *out_wy = (float)(scale * vy);
+    *out_wz = (float)(scale * vz);
 }
 
 extern "C" void tc_so3_mul(const float* R1, const float* R2, float* out_R12) {

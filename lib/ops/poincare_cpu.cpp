@@ -73,19 +73,22 @@ inline void project_row(float* x, int D, float sqrt_c) {
 
 inline void mobius_add_row(const float* x, const float* y, float* out,
                             int D, float c) {
-    float x2 = 0.0f, y2 = 0.0f, xy = 0.0f;
+    const double cd = (double)c;
+    double x2 = 0.0, y2 = 0.0, xy = 0.0;
     for (int d = 0; d < D; ++d) {
-        x2 += x[d] * x[d];
-        y2 += y[d] * y[d];
-        xy += x[d] * y[d];
+        const double xd = (double)x[d];
+        const double yd = (double)y[d];
+        x2 += xd * xd;
+        y2 += yd * yd;
+        xy += xd * yd;
     }
-    const float a = 1.0f + 2.0f * c * xy + c * y2;
-    const float b = 1.0f - c * x2;
-    float denom = 1.0f + 2.0f * c * xy + c * c * x2 * y2;
-    if (denom < kEpsNorm) denom = kEpsNorm;
-    const float inv = 1.0f / denom;
+    const double a = 1.0 + 2.0 * cd * xy + cd * y2;
+    const double b = 1.0 - cd * x2;
+    double denom = 1.0 + 2.0 * cd * xy + cd * cd * x2 * y2;
+    if (denom < 1e-15) denom = 1e-15;
+    const double inv = 1.0 / denom;
     for (int d = 0; d < D; ++d) {
-        out[d] = (a * x[d] + b * y[d]) * inv;
+        out[d] = (float)((a * (double)x[d] + b * (double)y[d]) * inv);
     }
     project_row(out, D, std::sqrt(c));
 }
