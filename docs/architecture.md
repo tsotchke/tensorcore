@@ -1,182 +1,435 @@
-# tensorcore — internal architecture
+# tensorcore — architecture
 
-This document describes how the library is put together — what each layer
-does, how a call flows from C ABI through Metal back to the user. It's the
-prerequisite for adding kernels, debugging dispatch failures, or reasoning
-about a new backend.
+This document describes how the library is put together: the backends, the
+public C ABI, the language bindings, the internal subsystems, and how a single
+call travels from a caller's `tc_gemm(...)` down to a GPU kernel and back.
 
-## The shape of a call
+It is the prerequisite for adding kernels, debugging a dispatch that landed on
+the wrong backend, or reasoning about a new target.
+
+Version: **v0.2.0**. Scope of the hardware claims in this document is exactly
+the qualification scope recorded in
+[releases/0.2.0.md](releases/0.2.0.md) — every number below is from a physical
+host run, not an estimate.
+
+---
+
+## 1. The shape of the library
+
+tensorcore is a **C11 shared library** (`libtensorcore`) with four backends
+behind one ABI. There is no graph, no IR, and no scheduler. It is a collection
+of opinionated kernels with a small, visible dispatch layer in front of them,
+plus the runtime services those kernels need (device lifecycle, pipeline cache,
+buffer pool, autotune, memory tiering, collectives).
 
 ```
-                 ┌──────────────────────────────────────────────┐
-                 │  Caller (C, C++, Python, Eshkol, Swift, ...) │
-                 └────────────────────┬─────────────────────────┘
-                                      │  tc_gemm(...)
-                                      ▼
-                 ┌──────────────────────────────────────────────┐
-                 │  include/tensorcore/*.h  — opaque C ABI       │
-                 └────────────────────┬─────────────────────────┘
-                                      │
-                                      ▼
-                 ┌──────────────────────────────────────────────┐
-                 │  lib/ops/*.mm  — op dispatch (Obj-C++)        │
-                 │  - pick kernel based on family + dtype + shape│
-                 │  - look up MTLComputePipelineState in cache   │
-                 │  - encode buffers, dispatch threadgroups      │
-                 │  - record tc_last_backend                     │
-                 └────────────────────┬─────────────────────────┘
-                                      │
-                       ┌──────────────┼─────────────────┬─────────────────┐
-                       ▼              ▼                 ▼                 ▼
-              ┌──────────────┐ ┌────────────┐  ┌──────────────┐ ┌───────────────┐
-              │ kernels/     │ │ lib/       │  │ lib/         │ │ lib/fallback/ │
-              │ metal/       │ │ tensorops/ │  │ distributed/ │ │ (MPS / cblas) │
-              │ (.metal,     │ │ (M5 path)  │  │              │ │               │
-              │  metallib)   │ │            │  │              │ │               │
-              └──────────────┘ └────────────┘  └──────────────┘ └───────────────┘
+  +-----------------------------------------------------------------------+
+  |  Callers                                                              |
+  |  C / C++ | Python (ctypes) | PyTorch | Rust | Swift | WASM | Eshkol    |
+  +----------------------------------+------------------------------------+
+                                     | tc_gemm(), tc_attention_forward(),
+                                     | tc_glc_kv_decode_splitk(), ...
+                                     v
+  +-----------------------------------------------------------------------+
+  |  include/tensorcore/*.h  --  39 public headers, 304 exported symbols  |
+  |  opaque handles: tc_context, tc_buffer, tc_stream, tc_dist_ctx        |
+  +----------------------------------+------------------------------------+
+                                     v
+  +-----------------------------------------------------------------------+
+  |  Op dispatch (lib/ops/, lib/cuda/, lib/hip/)                          |
+  |   - validate descriptor                                              |
+  |   - choose kernel from (dtype, family/arch, shape, capability bits)   |
+  |   - resolve pipeline / cuBLAS handle, encode buffers, launch          |
+  |   - tc_record_dispatch() -> tc_last_backend()                        |
+  +--+--------------+---------------+---------------+--------------------++
+     |              |               |               |                    |
+     v              v               v               v                    v
+  +--------+   +---------+    +----------+    +-----------+     +-----------+
+  | Apple  |   | NVIDIA  |    | Portable |    | AMD       |     | Fallbacks |
+  | Metal  |   | CUDA    |    | CPU      |    | ROCm/HIP  |     | MPS,      |
+  |        |   |         |    |          |    | (exp.)    |     | CBLAS     |
+  +--------+   +---------+    +----------+    +-----------+     +-----------+
+                                     |
+  +-----------------------------------------------------------------------+
+  |  Runtime services (lib/core/, lib/distributed/, lib/io/)              |
+  |  device lifecycle | pipeline cache | buffer pool | autotune | trace   |
+  |  memory tiers L0..L4 | checkpoint | GGUF loader                       |
+  |  Gloo TCP | DiLoCo v2 | mesh collectives | transport auth             |
+  +-----------------------------------------------------------------------+
 ```
 
-Every public entry point lives in `lib/ops/<group>.mm`. Every entry point
-in `lib/ops/*.mm` ends in either:
-1. an `[encoder dispatchThreadgroups:...]` call against a precompiled
-   `MTLComputePipelineState`, or
-2. a `tc_record_dispatch(...)` or fallback call in `lib/fallback/`.
+Every public entry point ends in one of exactly three things:
 
-That's it. There is no graph, no IR, no scheduler. The library is a
-collection of opinionated kernels with a tiny dispatch layer in front.
+1. a backend launch (`[encoder dispatchThreadgroups:...]`, a CUDA kernel
+   launch, a cuBLAS call, or a portable-CPU micro-kernel), followed by
+   `tc_record_dispatch(...)`;
+2. a fallback call (MPS, CBLAS/Accelerate, reference loop), also recorded; or
+3. a `tc_status_t` error before any work is launched.
 
-## Layout, file by file
+---
+
+## 2. Backends
+
+### 2.1 Apple Metal (production)
+
+Unified-memory GPU backend for Apple Silicon, built from
+`kernels/metal/*.metal` into a single `tensorcore.metallib`.
+
+| Family | Chips | simdgroup fp16/fp32 | simdgroup bf16 | Metal 4 TensorOps |
+|---|---|---|---|---|
+| `TC_FAMILY_APPLE7` | M1 generation | yes | emulated via fp32 bit-cast | no |
+| `TC_FAMILY_APPLE8` | M2 generation | yes | emulated via fp32 bit-cast | no |
+| `TC_FAMILY_APPLE9` | M3 generation | yes | native | no |
+| `TC_FAMILY_APPLE10` | M4 / M5 class | yes | native | yes, SDK 26.0+ |
+| `TC_FAMILY_APPLE11` | — | — | — | **reserved**, not probed |
+
+`Apple11` exists in `tc_family_t` only so that future family detection is an
+additive change; nothing dispatches on it in v0.2.0.
+
+`i8` GEMM on Metal does **not** have a simdgroup path: public MSL has no
+integer matrix element type, so `supports_i8_simdgroup` is always false and
+`TC_DTYPE_I8` is served by the tested **MPS** path (i8 -> fp32 compute ->
+i32 accumulate). This is a deliberate, verified route, not a gap.
+
+Qualified on **Apple M2 Ultra (Apple8, macOS arm64)**: Metal Release CTest
+59/59, GPU numerical controls 12/12, ASan+UBSan 40/40 with zero diagnostics.
+See [family_gating.md](family_gating.md).
+
+Headline measured kernels (M2 Ultra, `H=32, Sq=Sk=4096, causal`):
+
+| Kernel | v0.1.x | v0.2.0 | Speedup | vs MLX (rel RMS) |
+|---|---|---|---|---|
+| FlashAttention-2 fwd `D=64` | 19.7 ms | **7.23 ms** | 2.73x | 2.60e-4 |
+| FlashAttention-2 fwd `D=128` | 41.0 ms | **12.87 ms** | 3.19x | 2.62e-4 |
+| FP16 GEMM `4096^3` | — | **21.22 TFLOPS** (6.48 ms) | — | beats MPS FP32 (20.66 TFLOPS) |
+
+### 2.2 NVIDIA CUDA (production)
+
+`-DTC_ENABLE_CUDA=ON`. Direct CUDA/cuBLAS backend in `lib/cuda/`, with
+hand-written kernels for the paths cuBLAS does not cover
+(`glc_kv_decode.cu`, `riemannian_adam.cu`, `training.cu`).
+
+Verified **45/45 PASS** on the full CUDA Release CTest suite on every one of
+these physical devices:
+
+| Device | Arch | Toolkit |
+|---|---|---|
+| A100-SXM4-40GB | `sm_80` | CUDA 12.9.41 |
+| GeForce RTX 3090 | `sm_86` | CUDA 12.4.131 |
+| H100 80GB HBM3 | `sm_90` | CUDA 12.9.41 |
+| RTX PRO 6000 Blackwell Server Edition | `sm_120` | CUDA 12.9.41 |
+
+GEMM has two routes. If `A`, `B`, and `C` all point into CUDA managed or device
+memory, cuBLAS dereferences the user pointers directly (`cublas_sgemm_managed`,
+zero copies). Otherwise the backend stages through `cudaMalloc` + H2D/D2H.
+`tc_cuda_last_kernel_name()` tells you which one ran. fp16 goes through
+`cublasGemmEx` with `CUBLAS_GEMM_DEFAULT_TENSOR_OP`.
+
+See [cuda_comparison.md](cuda_comparison.md) and `include/tensorcore/cuda.h`
+(`tc_cuda_init`, `tc_cuda_is_active`, `tc_cuda_device_count`,
+`tc_cuda_device_at`, `tc_cuda_select_device`).
+
+### 2.3 Portable CPU (production)
+
+The backend you get with `-DTC_ENABLE_METAL=OFF` and no GPU backend, and the
+reference that every other backend is checked against. Pure C/C++ in
+`lib/ops/*_cpu.cpp` and `lib/core/device_cpu.cpp` — no GPU dependency, no
+Objective-C.
+
+Verified on **macOS arm64** (Portable CPU Release CTest), **Linux x86_64**, and
+**native Windows 11 x86_64** (MSYS2 UCRT64 GCC/Ninja, Release CTest
+**41/41 PASS**).
+
+fp32 GEMM micro-kernel ladder (`lib/ops/gemm_cpu.cpp`):
+
+```
+  x86_64:   AVX2+FMA in-tree kernel   (TC_USE_AVX2_GEMM=1)
+               |  unavailable / internal failure
+               v
+            CBLAS delegate (MKL > OpenBLAS)
+               |
+               v
+            reference triple loop     (correctness only)
+
+  aarch64:  Apple AMX coprocessor     (TC_USE_AMX_GEMM=1)
+               |
+               v
+            NEON in-tree kernel       (TC_USE_NEON_GEMM=1)
+               |
+               v
+            CBLAS delegate (Accelerate on Apple, OpenBLAS on Linux ARM)
+               |
+               v
+            reference triple loop
+```
+
+The in-tree SIMD kernels are opt-in in v0.2.0 so they can be A/B'd against the
+BLAS delegate; the BLAS delegate is the default. `TC_AVX2_THREADS` and
+`TC_AMX_THREADS` size their thread pools.
+
+The portable CPU backend also carries the full Riemannian, quantum, and paged
+decode op set, so a CPU-only build is functionally complete rather than a
+stub — see `lib/ops/unsupported_cpu.cpp` for the small set of ops that
+legitimately report `TC_ERR_UNSUPPORTED` instead of silently degrading.
+
+### 2.4 AMD ROCm / HIP (experimental)
+
+`-DTC_ENABLE_HIP=ON`, requires chipStar / LLVM 19 / SPIR-V. `lib/hip/`
+provides device enumeration and GEMM (`hipBLAS`), with
+`tc_hip_vendor_t` distinguishing AMD from other HIP-capable vendors.
+
+**Status: experimental, pending external hardware qualification.** No physical
+AMD device run is part of the v0.2.0 receipts; `scripts/ci_amd_smoke.sh`
+requires a dedicated host. Treat it as a build-verified path, not a qualified
+one. See [amd_hip_first_run.md](amd_hip_first_run.md) and `lib/hip/README.md`.
+
+### 2.5 Fallbacks
+
+`lib/fallback/mps_gemm.mm` (MetalPerformanceShaders GEMM: any shape, any chip,
+and the i8 route) and `lib/fallback/accelerate_gemm.c` (`cblas_sgemm`, the
+bit-exact CPU reference). Both are always compiled on Apple builds.
+
+---
+
+## 3. Public surface: 39 headers, 304 symbols
+
+`scripts/release_smoke.sh` asserts **304/304 exports** on a clean HEAD. The
+headers group as follows.
 
 ```
 include/tensorcore/
-  status.h          ← tc_status_t error codes; tc_status_string
-  dtype.h           ← tc_dtype_t enum (10 dtypes); tc_dtype_size, tc_dtype_name
-  device.h          ← tc_context, tc_buffer, tc_stream opaque types
-                      tc_family_t (Apple7..Apple10; Apple11 reserved), tc_device_info
-                      tc_init/shutdown, tc_buffer_alloc/free/map,
-                      tc_stream_create/destroy/sync
-  gemm.h            ← tc_gemm_desc, tc_gemm[/_async/_batched]
-                      tc_backend_t enum, tc_last_backend, tc_backend_name
-  attention.h       ← tc_attention_desc (with GQA, window, ALiBi fields)
-                      tc_attention_forward[/_async], tc_attention_backward
-  training.h        ← RMSnorm, LayerNorm, RoPE, SwiGLU, softmax, AdamW,
-                      fused RMSnorm+GEMV
-  conv.h            ← tc_conv2d_forward, tc_conv2d_backward_input/_weight
-  quantized.h       ← tc_quant_t, tc_quantize_weights, tc_gemv_quantized[/_async]
-                      tc_quantized_size
-  gguf.h            ← tc_gguf_file, tc_gguf_loaded_model, *open/close,
-                      metadata getters, tensor iteration, bulk load, matrix info
-  distributed.h     ← tc_dist_ctx, tc_dist_backend_t, tc_reduce_op_t,
-                      tc_dist_init/finalize, tc_allreduce, tc_broadcast,
-                      tc_allgather, tc_barrier
-  tensorcore.h      ← umbrella; includes all of the above
-                      TENSORCORE_VERSION_{MAJOR,MINOR,PATCH}, tc_version()
+  tensorcore.h          umbrella; TENSORCORE_VERSION_{MAJOR,MINOR,PATCH},
+                        tc_version()
 
-lib/core/
-  status.c          ← tc_status_string lookup table
-  dtype.c           ← tc_dtype_name lookup
-  device.mm         ← tc_init, tc_shutdown, tc_device_info_get
-                      tc_buffer_alloc/free/map/size
-                      tc_stream_*  — MTLDevice + MTLCommandQueue
-                      tc_last_backend (thread-local), tc_backend_name
-  pipeline_cache.mm ← name → MTLComputePipelineState cache
-                      tc_pipeline_get, function-constant variants
-  buffer_pool.mm    ← power-of-2 LIFO MTLBuffer pool keyed on size class
-  autotune.cpp      ← (M, N, K, dtype) → best-tile heuristic
-  internal.h        ← tc_kernel_kind_t, tc_record_dispatch, pool helpers
+  -- core runtime -------------------------------------------------------
+  status.h              tc_status_t, tc_status_string
+  dtype.h               tc_dtype_t (10 dtypes), tc_dtype_size, tc_dtype_name
+  device.h              tc_context / tc_buffer / tc_stream opaque handles,
+                        tc_family_t, tc_device_info, tc_init / tc_shutdown,
+                        tc_buffer_alloc/free/map, tc_stream_*
+  capabilities.h        versioned capability bitmask discovery (ABI v1)
+  memory_tier.h         tc_memory_tier_t L0..L4, tier hints, promote/demote
+  checkpoint.h          activation checkpoint register/discard/realize
+  cuda.h                NVIDIA backend introspection and device selection
+  hip.h                 AMD/HIP backend introspection (experimental)
 
-lib/ops/
-  gemm.mm           ← simdgroup_matrix dispatch, fallback ladder, batched/async
-  attention.mm      ← FlashAttention dispatch (D=64 / D=128, causal, GQA,
-                      window, ALiBi via function constants); backward
-  training.mm       ← RMSnorm, LayerNorm, RoPE, SwiGLU, softmax, AdamW,
-                      fused RMSnorm+GEMV
-  conv.mm           ← im2col → tc_gemm → col2im strategy
-  quantized.mm      ← Q4_0 / Q8_0 quantize + GEMV; async-stream batching
+  -- dense math ---------------------------------------------------------
+  gemm.h                tc_gemm_desc, tc_gemm[/_async/_batched],
+                        tc_backend_t, tc_last_backend, tc_backend_name
+  sparse_gemm.h         structured/unstructured sparse GEMM
+  conv.h                tc_conv2d_forward, tc_conv2d_backward_input/_weight
+  quantized.h           tc_quant_t, tc_quantize_weights,
+                        tc_gemv_quantized[/_async], tc_quantized_size
+  training.h            RMSnorm, LayerNorm, RoPE, SwiGLU, softmax, AdamW,
+                        fused RMSnorm/LayerNorm + GEMV
 
-lib/io/
-  gguf.c            ← memory-mapped GGUF v3 reader (metadata + tensors),
-                      bulk loader, matrix descriptor builder
+  -- attention ----------------------------------------------------------
+  attention.h           tc_attention_desc (GQA, window, ALiBi),
+                        tc_attention_forward[/_async], _backward
+  attention_decode.h    tc_attention_decode_desc, paged Split-K decode,
+                        bitwise-equal CPU reference, encode-into-stream form
+  glc_kv_decode.h       GLC-UNI1 heterogeneous-format paged KV decode and
+                        async in-VRAM page compaction
+  phase_attention.h     phase-coherent attention
+  quantum_attention.h   quantum-kernel attention
 
-lib/distributed/
-  distributed.mm    ← dispatch over backend enum
-  ring_local.mm     ← single-host ring all-reduce (threads + fork transport)
+  -- geometry / Riemannian ---------------------------------------------
+  metric.h, geodesic.h, poincare.h, lorentz.h, sphere.h, torus.h,
+  product_manifold.h, lie_groups.h, holonomic.h
+  riemannian_adam.h     Euclidean / Lorentz / Stiefel / Poincare Adam
 
-lib/fallback/
-  mps_gemm.mm       ← MetalPerformanceShaders GEMM (any shape, any chip)
-  accelerate_gemm.c ← cblas_sgemm CPU fallback (bit-exact reference)
+  -- quantum ------------------------------------------------------------
+  quantum_gates.h       gate application on state vectors
+  density_matrix.h      density-matrix evolution and measurement
 
-lib/tensorops/
-  tensorops_select.c← runtime feature-flag plumbing
-  tensorops_m5.mm   ← mpp::tensor_ops MMA paths (SDK 26.0+ gated)
+  -- distributed --------------------------------------------------------
+  distributed.h         tc_dist_ctx, tc_dist_backend_t, tc_reduce_op_t,
+                        tc_dist_init/finalize, tc_allreduce, tc_broadcast,
+                        tc_allgather, tc_barrier
+  diloco.h              DiLoCo outer optimizer, compression modes,
+                        tc_diloco_init / tc_diloco_init_ex (v2 config)
+  mesh_collective.h     tc_mesh_group_t, authenticated mesh collectives
+  remote_tensor.h       tensors resident on a peer
+  remote_shard.h        sharded parameter residency
+  transport_auth.h      identity authentication for transports
 
-lib/c_api/
-  c_api.mm          ← tc_version() and any ABI-only shims
-
-kernels/metal/
-  gemm_simdgroup.metal        ← 64×64 tile, BK=32, vec4 loads, fp32 accum
-  gemm_simdgroup_128.metal    ← 128×128 tile (TC_USE_128_TILE=1)
-  gemm_async.metal            ← async_copy variant (Xcode 16 only)
-  gemm_async_128.metal        ← async_copy + 128 tile
-  gemm_quantized.metal        ← Q4_0 / Q8_0 GEMV (M ≤ 4)
-  gemm_quantized_v2.metal     ← faster Q4_0 GEMV; default since v0.1.6
-  flash_attention.metal       ← D=64 fwd; causal + window + ALiBi constants
-  flash_attention_d128.metal  ← D=128 fwd
-  flash_attention_backward.metal       ← D=64 bwd (LSE-saved scheme)
-  flash_attention_backward_d128.metal  ← D=128 bwd
-  fused_norm_gemv.metal       ← fused RMSnorm + GEMV
-  training_kernels.metal      ← RMSnorm, LayerNorm, RoPE, SwiGLU, softmax,
-                                AdamW
-  conv2d.metal                ← im2col helper kernels
-  conv2d_backward.metal       ← col2im atomic accumulate
-  tensorops_gemm.metal        ← M5 mpp::tensor_ops GEMM (SDK 26+)
-  tensorops_flash_attention.metal ← M5 attention (SDK 26+)
-  metal_simdgroup_event.h     ← simdgroup_event utility header
-
-eshkol/
-  bridge/
-    tensorcore_codegen.cpp    ← FFI shim registered into eshkol-platform
-    INTEGRATION.md            ← drop-in instructions
-  tensorcore.esk              ← .esk type signatures
-  hello_tensorcore.esk        ← sample .esk program
-
-python/
-  tensorcore/__init__.py      ← ctypes wrapper for the whole C ABI
-  tests/test_basic.py         ← Python smoke test (gated CTest python_basic)
-
-bench/
-  bench_gemm.c                ← square 256..4096 sweep, all dtypes
-  bench_attention.c           ← D=64 attention, common transformer shapes
-  bench_inference_7b.c        ← Q4_0 7B decode latency harness
-
-examples/
-  hello_gemm.c                ← minimal C usage
-  gguf_inspect.c              ← CLI for GGUF metadata + tensor copy
+  -- io / bridges -------------------------------------------------------
+  gguf.h                memory-mapped GGUF v3 reader, bulk load, matrix info
+  eshkol_bridge.h       tc_eshkol_* C helpers backing the .esk externs
 ```
 
-## Lifecycle
+### dtypes
 
-### `tc_init` (lib/core/device.mm)
+Ten dtypes, numbered so dispatch tables can index by `(uint8_t)dtype`;
+**append-only, never renumbered**:
 
-1. Acquire the default `MTLDevice`.
+| Enum | Value | Notes |
+|---|---|---|
+| `TC_DTYPE_F16` | 0 | simdgroup_matrix on Apple7+ |
+| `TC_DTYPE_BF16` | 1 | native simdgroup on Apple9+; bit-cast via fp32 below that |
+| `TC_DTYPE_F32` | 2 | simdgroup_matrix on Apple7+ |
+| `TC_DTYPE_I8` | 3 | MPS / portable / CUDA / HIP paths, i32 accumulate |
+| `TC_DTYPE_I32` | 4 | i8 accumulators, indices |
+| `TC_DTYPE_F64` | 5 | emulated (SF64) on GPU |
+| `TC_DTYPE_SF64` | 6 | SoftFloat-64 storage (`uint2`) |
+| `TC_DTYPE_DF64` | 7 | double-float (f32+f32 unevaluated sum) |
+| `TC_DTYPE_FP24` | 8 | 24-bit ML format from eshkol-platform |
+| `TC_DTYPE_FP53` | 9 | 53-bit format from eshkol-platform |
+
+See [dtypes.md](dtypes.md) and [precision_emulation.md](precision_emulation.md).
+
+### Capability discovery
+
+`capabilities.h` is the **only** supported way to feature-test at runtime. A
+capability is usable if and only if its bit appears in **both**
+`known_capability_mask` and `available_capability_mask`. Do not infer support
+from the package version, do not probe for weak symbols, and do not treat an
+unknown bit as available. Bits are append-only within
+`TC_RUNTIME_CAPABILITIES_ABI_VERSION_1`.
+
+---
+
+## 4. Language bindings
+
+Six bindings ship with v0.2.0, all at export parity with the C ABI.
+
+| Binding | Path | v0.2.0 verification |
+|---|---|---|
+| Python (ctypes) | `python/tensorcore/` | CTest `python_basic`; full FFI parity |
+| PyTorch autograd | `bindings/pytorch/` | opt-in `bmm`, `addmm`, `baddbmm`; 3-step PyTorch-MPS mixed-precision transformer-block parity, `loss rel_rms = 2.66e-5` |
+| Rust | `bindings/rust/tensorcore-rs` | `tensorcore-rs 0.2.0`, 15/15 + doc-test |
+| SwiftPM | `bindings/swift/TensorCore` | 12/12 |
+| WASM | `bindings/wasm/` | 10/10 |
+| Eshkol | `eshkol/*.esk` | bridge smoke via `tensorcore_bridge_smoke.esk` |
+
+The Eshkol bridge is the one with a wrinkle worth stating: `eshkol/tensorcore.esk`
+declares `__tc-*` names through Eshkol's `extern` form and links them to the
+`tc_eshkol_*` C helpers exported by `libtensorcore`.
+`eshkol/bridge/tensorcore_codegen.cpp` remains as an optional raw-ABI
+declaration file for compiler-side integrations. Geometry and distributed
+surfaces have their own `.esk` modules (`lorentz.esk`, `poincare.esk`,
+`sphere.esk`, `product_manifold.esk`, `riemannian_adam.esk`,
+`quantum_gates.esk`, `phase_attention.esk`, `sparse_gemm.esk`,
+`remote_tensor.esk`). See [eshkol_integration.md](eshkol_integration.md),
+[python.md](python.md), and `bindings/wasm/README.md`.
+
+Cross-stack consumers are validated too: Moonlab's `quantum_simulator`
+`tensorcore_bridge` runs with 0 failures against `tensorcore 0.2.0`.
+
+---
+
+## 5. Layout, file by file
+
+```
+lib/core/                 runtime services
+  device.mm               tc_init / tc_shutdown / tc_device_info_get, Metal
+                          device + command queue, thread-local last-backend
+  device_cpu.cpp          same lifecycle for the portable CPU backend
+  apple_family.h          Apple7..Apple10 probing (Apple11 reserved)
+  pipeline_cache.mm       name + function-constants -> MTLComputePipelineState
+  buffer_pool.mm          power-of-2 LIFO MTLBuffer pool
+  autotune.cpp            (family, dtype, M, N, K) -> tile shape; sweep cache
+  capabilities.cpp        capability bitmask assembly
+  memory_tier.cpp         L0..L4 residency accounting and migration
+  checkpoint.cpp          activation checkpoint discard/realize
+  trace.cpp               TC_TRACE dispatch tracing
+  internal.h, cpu_float.h tc_kernel_kind_t, tc_record_dispatch, pool helpers
+
+lib/ops/                  op dispatch (Metal .mm + portable .cpp pairs)
+  gemm.mm / gemm_cpu.cpp  dense GEMM, fallback ladder, batched/async
+  gemm_cpu_{amx,avx2,neon}.cpp   in-tree CPU micro-kernels
+  attention.mm / attention_cpu.cpp               FlashAttention-2 fwd + bwd
+  attention_decode.mm / _cpu.cpp / _ref.c        paged Split-K decode
+  glc_kv_decode_cpu.c                            GLC-UNI1 CPU reference
+  training.mm / training_cpu.cpp                 norms, RoPE, SwiGLU, AdamW
+  conv.mm / conv2d_cpu.cpp                       im2col -> GEMM -> col2im
+  quantized.mm / quantized_cpu.cpp               Q4_0 / Q8_0 quantize + GEMV
+  sparse_gemm_cpu.cpp                            sparse GEMM
+  riemannian_adam_cpu.cpp                        Euclidean/Lorentz/Stiefel Adam
+  metric_, geodesic_, poincare_, lorentz_, sphere_, torus_,
+  product_manifold_, lie_groups_, holonomic_*_cpu.cpp   manifold ops
+  quantum_gates_cpu.cpp, density_matrix_cpu.cpp,
+  quantum_attention_cpu.cpp, phase_attention_cpu.cpp    quantum ops
+  unsupported_cpu.cpp                            explicit TC_ERR_UNSUPPORTED
+
+lib/cuda/                 NVIDIA backend
+  device.cpp, buffer.cpp  device enumeration, managed-memory buffers
+  gemm.cpp                cuBLAS routing (managed fast path vs staged)
+  sparse_gemm.cpp         sparse GEMM
+  glc_kv_decode.cu        GLC-UNI1 decode + async compaction kernels
+  riemannian_adam.cu      Lorentz/Stiefel Adam kernels
+  training.cu             norms / optimizer kernels
+
+lib/hip/                  AMD backend (experimental)
+  device.cpp, gemm.cpp, README.md
+
+lib/distributed/
+  distributed.mm / distributed_cpu.cpp   backend-enum dispatch
+  ring_local.mm                          single-host ring all-reduce
+  gloo_tcp.cpp                           Gloo-compatible TCP transport
+  diloco.cpp                             DiLoCo outer optimizer, v2 config
+  sparse_compress.cpp                    FP8 E4M3 / SignSGD wire packing
+  mesh_collective.cpp, mesh_internal.h   mesh groups and algorithms
+  remote_tensor.cpp, remote_shard.cpp    peer-resident tensors
+  transport_auth.cpp                     transport identity authentication
+
+lib/fallback/             mps_gemm.mm, accelerate_gemm.c
+lib/tensorops/            tensorops_select.c, tensorops_m5.mm (Metal 4)
+lib/io/                   gguf.c (memory-mapped GGUF v3)
+lib/c_api/                c_api.mm, c_api_cpu.c, eshkol_bridge.c
+
+kernels/metal/
+  gemm_simdgroup.metal            64x64 tile, BK=32, vec4 loads, fp32 accum
+  gemm_simdgroup_128.metal        128x128 tile (TC_USE_128_TILE=1)
+  gemm_async.metal                async-DMA variants incl. BK=16 double buffer
+  gemm_async_128.metal            async DMA + 128 tile
+  gemm_quantized.metal            Q4_0 / Q8_0 GEMV (M <= 4)
+  gemm_quantized_v2.metal         faster Q4_0 GEMV; default
+  flash_attention.metal           D=64 fwd; causal/window/ALiBi constants
+  flash_attention_d128.metal      D=128 fwd
+  flash_attention_backward.metal        D=64 bwd (LSE-saved scheme)
+  flash_attention_backward_d128.metal   D=128 bwd
+  attention_decode_splitk.metal   paged Split-K decode
+  fused_norm_gemv.metal           fused RMSnorm/LayerNorm + GEMV, 64-col tiled
+  training_kernels.metal          RMSnorm, LayerNorm, RoPE, SwiGLU, softmax,
+                                  AdamW
+  conv2d.metal, conv2d_backward.metal   im2col / col2im atomics
+  tensorops_gemm.metal                  Metal 4 mpp::tensor_ops GEMM
+  tensorops_flash_attention.metal       Metal 4 attention
+  metal_simdgroup_event.h, tc_georefine_common.h   shared headers
+
+bindings/   pytorch/ rust/ swift/ wasm/
+python/     tensorcore/ (ctypes wrapper), tests/
+eshkol/     bridge/, *.esk modules
+bench/      bench_gemm.c, bench_attention.c, bench_inference_7b.c
+examples/   hello_gemm.c, gguf_inspect.c
+```
+
+---
+
+## 6. Internal subsystems
+
+### 6.1 Device lifecycle
+
+**`tc_init`** (`lib/core/device.mm`, `device_cpu.cpp`):
+
+1. Acquire the default `MTLDevice` (Metal builds) or initialize the portable
+   CPU context.
 2. Classify the device into `tc_family_t` by probing public Apple7 through
-   Apple10 family values. Apple11 remains reserved.
-3. Detect `supports_bf16_simdgroup` (Apple9+) and
-   `supports_tensorops_m5` (SDK 26.0+ build plus M5/Apple10/Metal4 runtime).
-   `supports_i8_simdgroup` is always false because public MSL has no integer
-   matrix element type.
+   Apple10 family values. Apple11 remains reserved and is never matched.
+3. Detect `supports_bf16_simdgroup` (Apple9+) and `supports_tensorops_m5`
+   (SDK 26.0+ build **and** M5/Apple10/Metal 4 runtime).
+   `supports_i8_simdgroup` is always false — public MSL has no integer matrix
+   element type.
 4. Build the default `MTLCommandQueue`.
-5. Locate and load `tensorcore.metallib` (search order documented in
+5. Locate and load `tensorcore.metallib` (search order in
    [integrating_tensorcore.md](integrating_tensorcore.md)).
-6. Initialize the pipeline cache (lazy; pipelines are compiled on first
-   use, never at init).
-7. Initialize the buffer pool (zero buffers preallocated; pool fills as
-   you allocate).
-
-`tc_init` is idempotent. Calling it twice returns `TC_ERR_ALREADY_INITIALIZED`.
-Calling it from multiple threads is safe; the global context is guarded.
-
-### `tc_buffer_alloc` (lib/core/buffer_pool.mm)
+6. On CUDA builds, auto-attempt `tc_cuda_init()`; on HIP builds,
+   `tc_hip_init()`. Failure here is non-fatal — the context stays valid and
+   dispatch falls through to the remaining backends.
+7. Initialize the pipeline cache (lazy: pipelines compile on first use, never
+   at init) and the buffer pool (empty: it fills as you allocate).
+8. Assemble the capability bitmasks.
 
 The pool is keyed by power-of-2 size class. On allocation:
 
