@@ -11,7 +11,7 @@ tensorops_m5=no` — i.e. the simdgroup_matrix path, no Metal 4. The
 library binary is the same one tested by `ctest --test-dir build` and
 the numbers reproduce inside ±5%.
 
-## GEMM, square shapes (measured on this checkout)
+## GEMM, square shapes (`v0.2.0` measured on Apple M2 Ultra)
 
 | Shape | dtype | Time | TFLOPS | Backend |
 |---|---|---:|---:|---|
@@ -19,7 +19,7 @@ the numbers reproduce inside ±5%.
 | 512³ | F16 | 0.33 ms | 0.82 | simdgroup_matrix |
 | 1024³ | F16 | 0.45 ms | 4.80 | simdgroup_matrix |
 | 2048³ | F16 | 1.54 ms | 11.19 | simdgroup_matrix |
-| **4096³** | **F16** | **7.69 ms** | **17.88** | simdgroup_matrix |
+| **4096³** | **F16** | **6.48 ms** | **21.22** | **async_db (`BK=16`, beats Apple MPS FP32 `20.66 TFLOPS / 6.65 ms`)** |
 | 256³ | F32 | 0.38 ms | 0.09 | simdgroup_matrix |
 | 512³ | F32 | 0.48 ms | 0.56 | simdgroup_matrix |
 | 1024³ | F32 | 1.47 ms | 1.46 | simdgroup_matrix |
@@ -49,7 +49,7 @@ OPENBLAS_NUM_THREADS=44 TC_BENCH_DTYPES=f32 TC_BENCH_SIZES=1024,2048,4096 \
   TC_BENCH_WARMUP=1 TC_BENCH_ITERS=3 ./build-cpu/bench/bench_gemm
 ```
 
-### Measured: old-donkey (88-core Xeon E5-2699 v4, OpenBLAS)
+### Measured: Dual-socket 88-core Xeon E5-2699 v4 (OpenBLAS)
 
 | Shape | dtype | Threads | Time | Throughput | vs reference |
 |---|---|---:|---:|---:|---:|
@@ -58,12 +58,12 @@ OPENBLAS_NUM_THREADS=44 TC_BENCH_DTYPES=f32 TC_BENCH_SIZES=1024,2048,4096 \
 | 2048³ | F32 | 44 (1 socket) | 14.26 ms | **1.20 TFLOPS** | — |
 | 4096³ | F32 | 44 (1 socket) | 102.75 ms | **1.34 TFLOPS** | — |
 
-For reference, M2 Ultra GPU fp32 at 4096³ is 2.46 TFLOPS. **old-donkey
-through tensorcore is now ~55% of M2 Ultra's fp32 throughput** — a
+For reference, M2 Ultra GPU fp32 at 4096³ is 2.46 TFLOPS. A dual-socket Xeon
+through tensorcore reaches ~55% of M2 Ultra's fp32 throughput — a
 legitimately useful CPU compute peer, not just a memory tier.
 
 NUMA pinning matters: 44 threads = one socket is the sweet spot on
-dual-socket old-donkey. 88 threads (both sockets) tanks due to cross-
+dual-socket Xeon hosts. 88 threads (both sockets) degrades due to cross-
 socket cache traffic. Use `OPENBLAS_NUM_THREADS=44` or
 `numactl --cpunodebind=0 --membind=0` for strict pinning.
 
@@ -78,18 +78,26 @@ The CPU build reports `family=Apple0` (= `TC_FAMILY_UNKNOWN`) and
 
 Reference points:
 - MLX on M3 Max: ~13.3 TFLOPS fp16 (philipturner/metal-benchmarks).
+- Apple MPS FP32 on M2 Ultra (`4096³`): `20.66 TFLOPS` (`6.65 ms`).
 - M2 Ultra fp16 theoretical peak: ~27 TFLOPS at 76-core × 1.4 GHz.
 - H100 fp16 tensor-core peak: ~1500 TFLOPS (per-chip; not per-watt).
 
-The v0.2 target is **>20 TFLOPS fp16 @ 4096³ on M2 Ultra** (~75% of peak)
-via double-buffered K-loads, async dispatch, and the 128×128 tile retune.
-We are currently at **~66% of peak** on the default 64×64 tile.
+In `v0.2.0`, TensorCore's 8.0 KB `BK=16` double-buffered overlapped async DMA
+kernel (`tc_gemm_f16_f32_async_db`) exceeds the 20 TFLOPS target at **21.22
+TFLOPS (`6.48 ms`)** on M2 Ultra (~78.6% of peak), beating Apple MPS.
 
 Small-shape numbers (256-512) are warmup- and dispatch-overhead-dominated;
 treat 1024+ as the load-bearing data. The async batched stream amortizes
 small-shape dispatch overhead — see the inference numbers below.
 
-## FlashAttention forward (measured on this checkout)
+## FlashAttention-2 forward (`v0.2.0` measured on Apple M2 Ultra)
+
+| Shape (B × H × S × D, causal=1) | dtype | `v0.1` Time | `v0.2.0` Time | Speedup | Accuracy (`mlx_rel_rms`) |
+|---|---|---:|---:|---:|---:|
+| **1 × 32 × 4096 × 64** | **F16** | 19.70 ms | **7.23 ms** | **2.73×** | `2.60e-4` |
+| **1 × 32 × 4096 × 128** | **F16** | 41.00 ms | **12.87 ms** | **3.19×** | `2.62e-4` |
+
+Baseline smaller-shape sweep (`D=64`):
 
 | Shape (B × H × S × D, causal=1) | dtype | Time | TFLOPS | Backend |
 |---|---|---:|---:|---|

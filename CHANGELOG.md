@@ -1,6 +1,32 @@
 # Changelog
 
-## Unreleased
+## [0.2.0] — 2026-12-01
+
+### Apple Silicon (`Apple8` / M2 Ultra) Kernel Optimization
+- **FP16 GEMM (`kernels/metal/gemm_async.metal`, `lib/ops/gemm.mm`):** Added 8.0 KB `BK=16` double-buffered overlapped async DMA (`tc_gemm_f16_f32_async_db`, 4 TG/core, 1 barrier/K-block) auto-selected for `>= 3072×3072`, reaching **21.22 TFLOPS (`6.48 ms`) at `4096³`** on M2 Ultra — beating Apple MPS FP32 (`20.66 TFLOPS / 6.65 ms`).
+- **FlashAttention-2 Forward (`flash_attention.metal`, `flash_attention_d128.metal`):** Held `Q` permanently in registers (`q_frag[8]` / `q_frag[16]`), pipelined `sK`/`sV` dual-DMA loads, added in-register `diag(alpha)` rescale, branchless interior softmax fast path, sliding-window tile pruning, and last-tile zero-padding mask fix. Speedups on M2 Ultra (`H=32, S=4096, causal`): **`D=64`: `19.7 ms → 7.23 ms` (`2.73×`)**, **`D=128`: `41.0 ms → 12.87 ms` (`3.19×`)**.
+- **FlashAttention-2 Backward (`flash_attention_backward.metal`, `flash_attention_backward_d128.metal`):** Eliminated `sO` via 128-thread `half2`/`half4` `simd_sum` `D_i` reductions, aliased `sdP` onto `sS`, vectorized `half4` loads, switched to hardware `exp2`, and tightened `simdgroup_barrier` epilogues.
+- **Fused Norm+GEMV & Training Kernels (`fused_norm_gemv.metal`, `training_kernels.metal`):** Replaced 1-col/TG fused RMSNorm/LayerNorm+GEMV with 64-col coalesced tiled dispatch, vectorized `half4` RMSNorm/LayerNorm, and switched SwiGLU to hardware `exp2`. Verified 3-step PyTorch-MPS transformer parity (`loss rel_rms = 2.66e-5`).
+
+### CUDA & Heterogeneous GLC-UNI1 KV Decode
+- **GLC-UNI1 Mixed-Precision Paged Split-K Decode & Async Compaction (`include/tensorcore/glc_kv_decode.h`, `lib/ops/glc_kv_decode_cpu.c`, `lib/cuda/glc_kv_decode.cu`):** Added `tc_glc_kv_decode_splitk`, `tc_glc_kv_compact_page`, `tc_glc_kv_decode_workspace_bytes`, and `tc_glc_kv_vec_payload_bytes` (bringing public exports to 304/304 with full Python & Rust FFI parity). Supports all 5 formats (`FP32`, `Q8_0`, `TQ4`, `TQ3`, `TQ2P5`), asymmetric RoPE/non-RoPE key splits, optional QK-norm + output gate, `--fmad=false --prec-div=true --prec-sqrt=true` bitwise M-invariance (`0` differing bits across `M=1/4/16`, CPU parity `max_diff = 5.960e-08`), and zero-CPU-bounce async GPU in-VRAM compaction (`Q8_0 → TQ4 → TQ3 → TQ2P5`).
+- **CUDA Riemannian Adam (`lib/cuda/riemannian_adam.cu`):** Fixed multi-warp `vr[0]` race in `riemannian_adam_lorentz_kernel` for `D > 32`.
+- **Cross-Platform Portability (`tests/test_attention_decode_splitk.c`):** Replaced ARM-only `__fp16` with portable IEEE-754 binary16 RNE conversion for GCC x86_64 and Windows MinGW/UCRT64.
+
+### Distributed DiLoCo v2, Optimizers & Core Runtime
+- **ABI v1/v2 Compatibility:** Preserved legacy 32-byte `tc_diloco_config` in `tc_diloco_init` and added sized/versioned `tc_diloco_init_ex` for 36-byte v2 config (`quorum_floor`).
+- **Packed Wire Transport (`lib/distributed/gloo_tcp.cpp`):** Wired packed on-wire FP8 E4M3 (`4.0×` smaller) and SignSGD (`31.0×` smaller) across both `tc_gloo_packed_allreduce` and elastic `tc_gloo_diloco_elastic_step`.
+- **DiLoCo & Elastic Robustness:** Fixed Euclidean & Lorentz outer Adam moment persistence (`lib/distributed/diloco.cpp`) and elastic membership late-write divergence (`stop_elastic_peer`).
+- **Stiefel Polar Retraction (`lib/ops/riemannian_adam_cpu.cpp`):** Added Frobenius scaling, convergence-checked Newton-Schulz, twice-reorthogonalized MGS fallback, and atomic `TC_ERR_INVALID_ARG` rejection of zero/non-finite/rank-deficient inputs.
+- **Core Runtime:** Unified CPU/Metal paged decode bounds validation and integrated `checkpoint.cpp` discard/realize with `memory_tier.cpp` L0 resident-byte accounting.
+- **Bindings & Tooling:** Added opt-in PyTorch `bmm`, `addmm`, and `baddbmm` autograd ops; bumped `tensorcore-rs` to `0.2.0`; added `scripts/check_mps_training_parity.py`, `scripts/ci_amd_smoke.sh`, and `docs/amd_hip_first_run.md`.
+
+### Physical Hardware Qualification (`v0.2.0`, 0 failures)
+- **Apple M2 Ultra (`Apple8`):** 59/59 Metal Release CTest, 12/12 GPU controls, 40/40 ASan+UBSan, `release_smoke.sh` (`REQUIRE_GPU=1`), Rust 15/15+doc, SwiftPM 12/12, WASM 10/10.
+- **NVIDIA CUDA:** A100-SXM4-40GB (`sm_80`, 45/45), RTX 3090 (`sm_86`, 45/45), H100 80GB HBM3 (`sm_90`, 45/45), RTX PRO 6000 Blackwell (`sm_120`, 45/45).
+- **Native Windows 11 (`x86_64`):** 41/41 Windows Release CTest.
+
+## Unreleased (pre-0.2.0 notes)
 
 ### CUDA compatibility research
 

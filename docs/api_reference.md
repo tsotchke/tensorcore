@@ -1052,6 +1052,47 @@ tc_status_t tc_cuda_select_device(tc_context* ctx, int index);
 const char* tc_cuda_last_kernel_name(void);
 ```
 
+## `tensorcore/glc_kv_decode.h`
+
+Bitwise M-invariant Split-K paged decode attention over heterogeneous mixed-precision KV pages (`FP32`, `Q8_0`, `TQ4`, `TQ3`, `TQ2P5`) with asymmetric RoPE/non-RoPE key split, optional QK-norm, optional output gate, and async GPU in-VRAM page compaction (zero CPU bounce). See [glc_kv_decode.md](glc_kv_decode.md) for packing rules and verified hardware parity across `sm_80`, `sm_86`, `sm_90`, and `sm_120`.
+
+```c
+typedef enum tc_glc_kv_fmt {
+    TC_GLC_KV_FP32  = 0,
+    TC_GLC_KV_Q8_0  = 1,
+    TC_GLC_KV_TQ4   = 2,
+    TC_GLC_KV_TQ3   = 3,
+    TC_GLC_KV_TQ2P5 = 4
+} tc_glc_kv_fmt_t;
+
+size_t tc_glc_kv_vec_payload_bytes(tc_glc_kv_fmt_t fmt, size_t dim);
+size_t tc_glc_kv_decode_workspace_bytes(const tc_glc_kv_decode_desc_t* desc);
+
+tc_status_t tc_glc_kv_decode_splitk(
+    const tc_glc_kv_decode_desc_t* desc,
+    const float*                   q_f32,
+    const tc_glc_kv_page_desc_t*   pages,
+    const int32_t*                 block_table,
+    const int32_t*                 row_seq,
+    const int32_t*                 ctx_lens,
+    const float*                   q_norm_weight,
+    const float*                   k_norm_weight,
+    const float*                   gate_f32,
+    float*                         workspace,
+    float*                         out_f32,
+    void*                          cuda_stream,
+    int                            on_device);
+
+tc_status_t tc_glc_kv_compact_page(
+    const tc_glc_kv_page_desc_t* src_page,
+    tc_glc_kv_page_desc_t*       dst_page,
+    tc_glc_kv_fmt_t              dst_fmt_k_rope,
+    tc_glc_kv_fmt_t              dst_fmt_k_nope,
+    tc_glc_kv_fmt_t              dst_fmt_v,
+    void*                        cuda_stream,
+    int                          on_device);
+```
+
 ## Notes for ABI consumers
 
 - All entry points are `extern "C"`. C++ headers reverse-include cleanly.

@@ -5,22 +5,27 @@ the *why*, and the *where it's going*. Top-level files in the repo root
 (`README.md`, `ROADMAP.md`, `CHANGELOG.md`, `ONBOARDING.md`, `CONTRIBUTING.md`)
 are the entry points; everything below goes deeper.
 
-## Where everything is (2026-10-03)
+## Where everything is (`v0.2.0`)
 
+- **[releases/0.2.0.md](releases/0.2.0.md)** — current `v0.2.0` release notes,
+  6-target physical hardware qualification matrix, and kernel wins.
 - **[INDEX.md](INDEX.md)** — every tracked document under `docs/`, generated
   by `scripts/build_doc_indexes.py`; the repository-wide list is the root
   `INDEX.md`.
-- **[BRANCH_MAP_20261003.md](BRANCH_MAP_20261003.md)** — which branch holds
-  the split-K decode attention the native qLLM lane links, the DiLoCo
-  dropout-tolerance work, and the pre-public history.
-- **[OVERVIEW_0_1_23.md](OVERVIEW_0_1_23.md)** — the 0.1.23 README body as it
-  stood on 2026-08-30 (thesis, per-component table, family gating, layout).
+- **[glc_kv_decode.md](glc_kv_decode.md)** — GLC-UNI1 mixed-precision paged
+  Split-K decode attention (`FP32`/`Q8_0`/`TQ4`/`TQ3`/`TQ2P5`) and async
+  in-VRAM GPU page compaction.
+- **[riemannian_and_quantum.md](riemannian_and_quantum.md)** — Riemannian
+  manifolds (Poincaré, Lorentz, Sphere, Stiefel, Torus, Product), Lie groups
+  ($SO(3)$, $SU(2)$), Riemannian Adam, and quantum primitives.
+- **[amd_hip_first_run.md](amd_hip_first_run.md)** — first-run smoke guide for
+  the experimental AMD ROCm/HIP backend (`scripts/ci_amd_smoke.sh`).
 - **[deployment.md](deployment.md)** — the heterogeneous-mesh operating
-  handbook for the distributed substrate (4-rank reference deployment).
+  handbook for the distributed substrate.
 - **[design/tc-cuda-universal-substrate-20260827.md](design/tc-cuda-universal-substrate-20260827.md)**
   — the tc-cuda design: CUDA source as a fail-closed on-ramp to the substrate.
 - **[../lib/hip/README.md](../lib/hip/README.md)** — the experimental
-  HIP/chipStar backend (not qualified in 0.1.23).
+  HIP/chipStar backend.
 
 ## Reading order for a new contributor
 
@@ -41,7 +46,7 @@ are the entry points; everything below goes deeper.
 
 ## Reading order for a downstream consumer
 
-1. **[releases/0.1.23.md](releases/0.1.23.md)** — qualified platforms,
+1. **[releases/0.2.0.md](releases/0.2.0.md)** — qualified platforms,
    ABI changes, upgrade guidance, release artifacts, and known limitations.
 2. **[integrating_tensorcore.md](integrating_tensorcore.md)** — build,
    install, link via CMake / pkg-config / Python.
@@ -103,15 +108,15 @@ are the entry points; everything below goes deeper.
 - **[diloco.md](diloco.md)** — low-communication outer-loop training for
   cross-site meshes, plus current implementation status.
 - **[mesh_resource_scheduler.md](mesh_resource_scheduler.md)** — the
-  mesh-wide lease and queue controller for shared hardware such as
-  `cosbox:cuda3090`.
+  mesh-wide lease and queue controller for shared GPU hardware.
 - **[python.md](python.md)** — the `tensorcore` Python binding, ctypes
   layout, numpy interop.
 
 ### Operations
 
-- **[releases/0.1.23.md](releases/0.1.23.md)** — current public release
-  contract and qualification matrix.
+- **[releases/0.2.0.md](releases/0.2.0.md)** — current public release
+  contract and 6-target hardware qualification matrix.
+- **[releases/0.1.23.md](releases/0.1.23.md)** — prior `0.1.23` release notes.
 - **[release_privacy.md](release_privacy.md)** — public-source privacy gate,
   safe examples, export rules, and Git-history requirements.
 - **[campaigns/tensorcore-finish-20260824/README.md](campaigns/tensorcore-finish-20260824/README.md)** —
