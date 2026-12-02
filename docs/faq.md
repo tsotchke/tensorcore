@@ -50,20 +50,21 @@ simdgroups × 32 = 512 threads per CTA with 16 fp32 accumulator fragments
 per simdgroup. That's enough to throttle occupancy on Apple7-9.
 
 The fix is the v0.2 retune: smaller per-simdgroup fragment count (TM=2,
-TN=4) with WM=4×WN=2 sg grid. See [gemm.md § 128×128](gemm.md#the-128128-tile-opt-in).
+TN=4) with WM=4×WN=2 sg grid. See [gemm.md § Why 64×64 and not 128×128](gemm.md#why-6464-and-not-128128).
 
 Today: only use `TC_USE_128_TILE=1` if you're benching it; the default
 64×64 is faster at all shapes on M1-M4.
 
-## "Why does FlashAttention D=128 have lower throughput than D=64?"
+## "Why did FlashAttention D=128 have lower throughput than D=64 in v0.1?"
 
-Threadgroup memory budget. At D=128, fitting `sQ` + `sK` + `sV` + `sS` +
-`sP` in 32 KB forces Br = Bc = 16. At D=64, Br = Bc = 32 fits
-comfortably. Smaller tiles = lower arithmetic intensity = lower TFLOPS.
+In `v0.1`, fitting `sQ` + `sK` + `sV` + `sS` + `sP` inside 32 KB of threadgroup
+memory forced `Br = Bc = 16` at `D=128` (`41.0 ms` on M2 Ultra at `H=32, S=4096`).
 
-The v0.2 plan uses aliased threadgroup memory regions (reuse `sK` as `sP`
-after K is consumed) to recover Br = Bc = 32 at D=128 on Apple9+. See
-[attention.md § Why Br x Bc](attention.md#why-br-bc-32-32-at-d64-and-16-16-at-d128).
+In `v0.2.0`, holding `Q` permanently in registers (`q_frag[16]`) freed `sQ` as
+a dedicated `sV` buffer for dual-DMA pipelining and unlocked zero-spill
+`Br = Bc = 32` (`WM=4, WN=2`, 256 threads) at `D=128`, cutting latency to
+**`12.87 ms` (`3.19×` speedup)** even on Apple8. See
+[attention.md § v0.2.0 forward](attention.md#v020-forward-the-pipelined-q-in-registers-rewrite).
 
 ## "Why does the bench report different TFLOPS than `2 × M × N × K / time`?"
 
