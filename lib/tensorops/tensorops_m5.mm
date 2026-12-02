@@ -74,6 +74,48 @@ bool tensorops_attention_runtime_enabled(void) {
     return true;
 }
 
+id<MTLComputePipelineState> resolve_gemm_pipeline(tc_context* ctx,
+                                                  NSString* name,
+                                                  bool trans_a,
+                                                  bool trans_b,
+                                                  tc_status_t* err) {
+    NSString* key = [NSString stringWithFormat:@"%@:ta=%d:tb=%d",
+                                                name,
+                                                trans_a ? 1 : 0,
+                                                trans_b ? 1 : 0];
+    {
+        id<MTLComputePipelineState> cached = nil;
+        @synchronized(ctx->pipelines) {
+            cached = [(TCPipelineCache*)ctx->pipelines pipelines][key];
+        }
+        if (cached) { if (err) *err = TC_OK; return cached; }
+    }
+
+    MTLFunctionConstantValues* cv = [MTLFunctionConstantValues new];
+    [cv setConstantValue:&trans_a type:MTLDataTypeBool atIndex:0];
+    [cv setConstantValue:&trans_b type:MTLDataTypeBool atIndex:1];
+
+    NSError* nserr = nil;
+    id<MTLFunction> fn = [ctx->library newFunctionWithName:name
+                                            constantValues:cv
+                                                     error:&nserr];
+    if (!fn) {
+        if (err) *err = TC_ERR_KERNEL_NOT_FOUND;
+        return nil;
+    }
+    id<MTLComputePipelineState> pso =
+        [ctx->device newComputePipelineStateWithFunction:fn error:&nserr];
+    if (!pso) {
+        if (err) *err = TC_ERR_PIPELINE;
+        return nil;
+    }
+    @synchronized(ctx->pipelines) {
+        [(TCPipelineCache*)ctx->pipelines pipelines][key] = pso;
+    }
+    if (err) *err = TC_OK;
+    return pso;
+}
+
 id<MTLComputePipelineState> resolve_attention_pipeline(tc_context* ctx,
                                                        NSString* name,
                                                        bool causal,
@@ -172,7 +214,8 @@ extern "C" tc_status_t tc_tensorops_gemm_attempt(tc_context* ctx,
     }
 
     NSString* kname = [NSString stringWithUTF8String:cname];
-    id<MTLComputePipelineState> pso = tc_pipeline_get(ctx, kname, &err);
+    id<MTLComputePipelineState> pso = resolve_gemm_pipeline(
+        ctx, kname, desc->transpose_a, desc->transpose_b, &err);
     if (!pso) return err;
 
     @autoreleasepool {

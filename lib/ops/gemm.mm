@@ -324,7 +324,6 @@ extern "C" tc_status_t tc_gemm(tc_context* ctx,
      * + device-name and silently returns TC_ERR_UNSUPPORTED_* otherwise. */
     if (ctx->info.supports_tensorops_m5 &&
         desc->alpha == 1.0f && desc->beta == 0.0f &&
-        !desc->transpose_a && !desc->transpose_b &&
         gemm_uses_default_layout(desc)) {
         s = tc_tensorops_gemm_attempt(ctx, desc, A, B, C);
         if (s == TC_OK) return tc_record_dispatch("tc_gemm", TC_BACKEND_TENSOROPS_M5, TC_OK);

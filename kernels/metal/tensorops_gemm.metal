@@ -35,6 +35,9 @@ constant constexpr int TC4_M_TILE = 64;
 constant constexpr int TC4_N_TILE = 32;
 constant constexpr int TC4_SG_COUNT = 4;
 
+constant bool g_tc4_trans_a [[function_constant(0)]];
+constant bool g_tc4_trans_b [[function_constant(1)]];
+
 inline uint2 tc4_swizzle_tgid(uint2 tgid, uint2 grid) {
     constexpr uint SW = 8;
     const uint linear = tgid.y * grid.x + tgid.x;
@@ -44,6 +47,40 @@ inline uint2 tc4_swizzle_tgid(uint2 tgid, uint2 grid) {
     const uint x_base = panel * SW;
     const uint w = min(SW, grid.x - x_base);
     return uint2(x_base + (rem % w), rem / w);
+}
+
+template <typename T, int BM, int BN, int SG, bool TransA, bool TransB>
+inline void tc4_gemm_dispatch(device T* A_buf,
+                              device T* B_buf,
+                              device T* C_buf,
+                              uint M,
+                              uint N,
+                              uint K,
+                              uint2 tgid,
+                              uint2 grid)
+{
+    const uint2 tile = tc4_swizzle_tgid(tgid, grid);
+    const uint row0 = tile.y * BM;
+    const uint col0 = tile.x * BN;
+
+    auto A = tensor<device T, dextents<int32_t, 2>, tensor_inline>(
+        A_buf, dextents<int32_t, 2>(int32_t(TransA ? M : K), int32_t(TransA ? K : M)));
+    auto B = tensor<device T, dextents<int32_t, 2>, tensor_inline>(
+        B_buf, dextents<int32_t, 2>(int32_t(TransB ? K : N), int32_t(TransB ? N : K)));
+    auto C = tensor<device T, dextents<int32_t, 2>, tensor_inline>(
+        C_buf, dextents<int32_t, 2>(int32_t(N), int32_t(M)));
+
+    constexpr auto md = matmul2d_descriptor(
+        BM, BN, dynamic_length_v<int>,
+        TransA, TransB, false,
+        matmul2d_descriptor::mode::multiply);
+
+    matmul2d<md, execution_simdgroups<SG>> mm;
+
+    auto mA = TransA ? A.slice(row0, 0) : A.slice(0, row0);
+    auto mB = TransB ? B.slice(0, col0) : B.slice(col0, 0);
+    auto cSlice = C.slice(col0, row0);
+    mm.run(mA, mB, cSlice);
 }
 
 template <typename T, int BM, int BN, int SG>
@@ -56,28 +93,15 @@ inline void tc4_gemm_impl(device T* A_buf,
                           uint2 tgid,
                           uint2 grid)
 {
-    const uint2 tile = tc4_swizzle_tgid(tgid, grid);
-    auto A = tensor<device T, dextents<int32_t, 2>, tensor_inline>(
-                A_buf, dextents<int32_t, 2>(int32_t(K), int32_t(M)));
-    auto B = tensor<device T, dextents<int32_t, 2>, tensor_inline>(
-                B_buf, dextents<int32_t, 2>(int32_t(N), int32_t(K)));
-    auto C = tensor<device T, dextents<int32_t, 2>, tensor_inline>(
-                C_buf, dextents<int32_t, 2>(int32_t(N), int32_t(M)));
-
-    constexpr auto md = matmul2d_descriptor(
-        BM, BN, dynamic_length_v<int>,
-        false, false, false,
-        matmul2d_descriptor::mode::multiply);
-
-    matmul2d<md, execution_simdgroups<SG>> mm;
-
-    const uint row0 = tile.y * BM;
-    const uint col0 = tile.x * BN;
-
-    auto mA = A.slice(0,    row0);
-    auto mB = B.slice(col0, 0);
-    auto cSlice = C.slice(col0, row0);
-    mm.run(mA, mB, cSlice);
+    if (!g_tc4_trans_a && !g_tc4_trans_b) {
+        tc4_gemm_dispatch<T, BM, BN, SG, false, false>(A_buf, B_buf, C_buf, M, N, K, tgid, grid);
+    } else if (!g_tc4_trans_a && g_tc4_trans_b) {
+        tc4_gemm_dispatch<T, BM, BN, SG, false, true>(A_buf, B_buf, C_buf, M, N, K, tgid, grid);
+    } else if (g_tc4_trans_a && !g_tc4_trans_b) {
+        tc4_gemm_dispatch<T, BM, BN, SG, true, false>(A_buf, B_buf, C_buf, M, N, K, tgid, grid);
+    } else {
+        tc4_gemm_dispatch<T, BM, BN, SG, true, true>(A_buf, B_buf, C_buf, M, N, K, tgid, grid);
+    }
 }
 
 /* ====================================================================== *
