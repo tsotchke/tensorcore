@@ -317,11 +317,13 @@ ASan+UBSan CTest 40 of 40 with 0 sanitizer diagnostics, clean-HEAD
 exports and reporting 0 privacy findings, Rust 15 of 15 plus the doc-test,
 SwiftPM 12 of 12, and WASM 10 of 10.
 
-only** — no attention, softmax, RoPE or RMSNorm — on random weights at the 7B
-llama shape. End-to-end decode will land lower. The honest claim is "the GEMV
-core is faster than llama.cpp's; the rest of the loop is integration work."
+The Q4_0 figure measures the GEMV kernel alone, with no attention,
+softmax, RoPE or RMSnorm in the measured region, on random weights at the
+7B llama shape. End-to-end decode throughput on the same chip will be
+lower than 179.2 tok/s. The scope of the claim is the GEMV kernel, and the
+remainder of the decode loop is not covered by this measurement.
 
-### 3.2 NVIDIA CUDA — four generations, 45/45 PASS each
+### 3.2 NVIDIA CUDA qualification across four generations
 
 | GPU | Arch | Host / toolkit | CUDA Release CTest | `test_glc_kv_decode` |
 |---|---|---|---|---|
@@ -330,38 +332,38 @@ core is faster than llama.cpp's; the rest of the loop is integration work."
 | H100 80GB HBM3 | `sm_90` | Linux x86_64, CUDA 12.9.41 | **45/45 PASS** | 0 differing bits; `max_diff = 5.960e-08`; compaction byte-identical |
 | RTX PRO 6000 Blackwell Server Edition (97887 MiB) | `sm_120` | Linux x86_64, CUDA 12.9.41 | **45/45 PASS** | 0 differing bits; `max_diff = 5.960e-08`; compaction byte-identical |
 
-Also qualified: **native Windows 11** x86_64 (MSYS2 UCRT64, GCC/Ninja),
-Windows Release CTest **41/41 PASS**.
+Native Windows 11 on x86_64 (MSYS2 UCRT64, GCC/Ninja) is also qualified,
+with the Windows Release CTest suite passing 41 of 41 tests.
 
-Read that table as the portability claim it is: identical source, identical
-`max_diff` to eight significant figures, from Ampere through Blackwell. The
-`5.960e-08` is one fp32 ULP at the relevant magnitude — it is the same number
-on all four because the kernel is reduction-order-deterministic by
-construction, not because the GPUs happen to agree.
+The four rows report identical source producing the same `max_diff` to
+eight significant figures from Ampere through Blackwell. The `5.960e-08`
+value is one fp32 unit in the last place at the magnitude of the compared
+outputs, and it is identical across the four GPUs because the kernel fixes
+its reduction order by construction.
 
 ### 3.3 Cross-stack consumer integration
 
-Moonlab `quantum_simulator` `tensorcore_bridge`: **0 failures** against
-`tensorcore 0.2.0`. PyTorch-MPS mixed-precision transformer block, 3 steps:
-`loss rel_rms = 2.66e-5`.
+The Moonlab `quantum_simulator` `tensorcore_bridge` test suite reports 0
+failures against `tensorcore 0.2.0`. The PyTorch-MPS mixed-precision
+transformer block over 3 steps reports `loss rel_rms = 2.66e-5`.
 
 ### 3.4 Pending external qualification
 
-- Physical AMD ROCm/HIP (`scripts/ci_amd_smoke.sh`) — the `tc_hip_*` ABI
-  exists; a dedicated host run does not yet. See
+- Physical AMD ROCm/HIP (`scripts/ci_amd_smoke.sh`). The `tc_hip_*` ABI
+  exists and a dedicated host run has not been performed. See
   [amd_hip_first_run.md](amd_hip_first_run.md).
-- **Apple M5 (`Apple10`, Metal 4 TensorOps)** — the dispatch path exists;
-  qualification needs M5 hardware.
+- **Apple M5 (`Apple10`, Metal 4 TensorOps).** The dispatch path exists and
+  qualification requires M5 hardware.
 
-Have one of these? [hardware_evidence_contribution.md](hardware_evidence_contribution.md)
-describes how to submit a receipt, and
-[hardware_runner_setup.md](hardware_runner_setup.md) how to set up a runner.
+[hardware_evidence_contribution.md](hardware_evidence_contribution.md)
+describes how to submit a measurement from either configuration, and
+[hardware_runner_setup.md](hardware_runner_setup.md) covers runner setup.
 
 ---
 
-## 4. The translation cheat sheet
+## 4. API translation reference
 
-### Initialize
+### Initialization
 
 ```cuda
 cudaSetDevice(0);
@@ -373,7 +375,7 @@ tc_context* ctx;
 tc_init(&ctx);          /* idempotent; second call returns TC_ERR_ALREADY_INITIALIZED */
 ```
 
-### Allocate
+### Allocation
 
 ```cuda
 void* d_A;
@@ -459,8 +461,8 @@ ncclAllReduce(buf, buf, n, ncclFloat16, ncclSum, comm, stream);
 tc_allreduce(dist_ctx, buf, n, TC_DTYPE_F16, TC_REDUCE_SUM);
 ```
 
-For the low-communication path you do not call a compressed collective
-directly — you declare the codec and let `tc_diloco_step` own the wire:
+For the low-communication path, the codec is declared on the DiLoCo
+config and `tc_diloco_step` performs the compressed transfer:
 
 ```c
 tc_diloco_config cfg = {0};                  /* v2 layout, 36 bytes */
@@ -479,7 +481,7 @@ if (outer_pending)
     tc_diloco_apply_outer(dl);               /* Δθ -> compress -> allreduce -> outer Adam */
 ```
 
-### Async + streams
+### Asynchronous execution and streams
 
 ```cuda
 cudaStream_t s;  cudaStreamCreate(&s);
@@ -496,133 +498,134 @@ tc_stream_sync(s);
 
 ---
 
-## 5. Where the analogy breaks
+## 5. Limits of the mapping
 
 - **No `cudaGraph` equivalent.** Fusion happens at the kernel level
   (`tc_fused_rmsnorm_gemv`, `tc_fused_layernorm_gemv`,
   `tc_fused_rmsnorm_gemv_quantized`). Graph capture is roadmap.
-- **No Triton on Metal.** Eshkol plays that role in our ecosystem; direct
-  PyTorch / JAX / MLX lowering to TensorCore is roadmap. The PyTorch
-  `bmm`/`addmm`/`baddbmm` autograd ops are an opt-in beachhead, not a backend.
+- **No Triton on Metal.** Eshkol serves that role here, and direct
+  PyTorch, JAX or MLX lowering to TensorCore is roadmap work. The PyTorch
+  `bmm`, `addmm` and `baddbmm` autograd ops are an opt-in integration
+  covering those three operations only.
 - **No `nvidia-smi` on Apple.** The closest pair is
   `system_profiler SPDisplaysDataType` for the spec and
-  `powermetrics --samplers gpu_power` for live wattage. We report family and
-  recommended working set via `tc_device_info_get`; see
+  `powermetrics --samplers gpu_power` for live wattage. `tc_device_info_get`
+  reports the family and the recommended working set; see
   [observability.md](observability.md).
 - **No compute-vs-graphics queue split.** Apple GPUs run both on the same
-  command queues; we ignore the distinction and submit compute.
+  command queues, and the library submits compute work without
+  distinguishing them.
 - **No NVLink/NVSwitch analogue.** GLOO TCP today; a Thunderbolt-5 ring is
   roadmap. Interconnect-bound jobs belong on NVIDIA.
-- **No Hopper-class FP8 transformer engine on Apple.** bf16 + fp32 accum
-  today; emulation is roadmap ([precision_emulation.md](precision_emulation.md)).
+- **No Hopper-class FP8 transformer engine on Apple.** bf16 with fp32
+  accumulation today, and emulation is roadmap work ([precision_emulation.md](precision_emulation.md)).
 
 ---
 
-## 6. Honest comparison: per-watt, unified memory, software vs silicon
+## 6. Comparison by throughput, per-watt efficiency, and memory capacity
 
-Three separate claims that get conflated constantly. Keeping them apart is
-the whole point of this section.
+### 6.1 Per-chip dense fp16 throughput
 
-### 6.1 Raw per-chip throughput — NVIDIA wins, decisively
+H100's fp16 tensor-core peak is approximately 1500 TFLOPS. M2 Ultra at the
+measured 21.22 TFLOPS on `4096³` dense fp16 GEMM is approximately 70 times
+lower per chip. The difference is attributable to die area allocated to
+tensor cores and to HBM3 bandwidth, neither of which a kernel
+implementation can supply.
 
-H100's fp16 tensor-core peak is ~1500 TFLOPS. M2 Ultra at 21.22 TFLOPS is
-**~70× behind per chip** on dense fp16 GEMM. That gap is silicon: die area
-spent on tensor cores and HBM3 bandwidth we do not have. No kernel we write
-closes it, this year or any year.
+The measured 21.22 TFLOPS is approximately 79% of M2 Ultra's roughly 27
+TFLOPS theoretical fp16 ceiling, and above Apple's MPS FP32 result of
+20.66 TFLOPS on the same host.
 
-What our 21.22 TFLOPS *does* mean is that we are at ~79% of M2 Ultra's ~27
-TFLOPS theoretical fp16 ceiling, and ahead of Apple's own MPS on the same
-silicon. That is the only fight software can win: **extracting the chip you
-have.**
-
-### 6.2 Per-watt — Apple wins at inference, and it is physics not software
+### 6.2 Per-watt efficiency at inference
 
 | Workload | Apple Silicon | H100 | Ratio |
 |---|---|---|---|
-| 7B fp16 llama decode | ~50–80 tok/s @ ~30 W (M3 Max) | similar tok/s @ ~350 W | **~5–10× tokens/joule** |
-| Idle power | ~5 W | ~50–70 W | ~10× |
-| Cold start | ~0 ms | seconds (CUDA init + model load) | unbounded |
+| 7B fp16 llama decode | approximately 50 to 80 tok/s at approximately 30 W (M3 Max) | comparable tok/s at approximately 350 W | approximately 5 to 10 times the tokens per joule |
+| Idle power | approximately 5 W | approximately 50 to 70 W | approximately 10 times lower |
+| Cold start | no device initialization step | seconds, for CUDA initialization plus model load | not expressible as a ratio |
 
-Decode is memory-bandwidth-bound, not FLOP-bound, so the 70× FLOP deficit
-barely matters while the power ratio fully does. Integrated memory, no PCIe,
-and no 350 W thermal envelope are structural.
+Decode throughput is bound by memory bandwidth rather than by FLOPs, so
+the 70-times per-chip FLOP difference has limited effect on decode while
+the power ratio applies in full. Integrated memory, the absence of PCIe,
+and the absence of a 350 W thermal envelope are properties of the
+hardware design.
 
-**The honest caveats**, which most per-watt claims omit:
+Caveats on these figures:
 
-- This is **inference**. On *training*, which is FLOP-bound and
-  interconnect-bound, the comparison inverts and NVIDIA wins on per-watt too.
-- The decode figures are from the published M3 Max / H100 ranges at
-  comparable quantization, not from a single-harness head-to-head we ran
-  ourselves. Treat them as an order-of-magnitude structural claim.
-- Wall power for a Mac Studio is not the GPU's 30 W; compare system to system
-  if you are sizing a datacenter.
-- We have **no head-to-head training benchmark against an H100 cluster.**
-  The GLOO substrate is real and measured; the high-bandwidth ring is not
-  shipped.
+- The scope is inference. For training, which is bound by FLOPs and by
+  interconnect bandwidth, the per-watt comparison favors NVIDIA.
+- The decode figures are taken from published M3 Max and H100 ranges at
+  comparable quantization rather than from a single-harness comparison run
+  here, so they carry order-of-magnitude precision only.
+- Wall power for a Mac Studio exceeds the GPU's approximately 30 W, so
+  datacenter sizing requires a system-to-system comparison.
+- No head-to-head training benchmark against an H100 cluster has been run.
+  The GLOO substrate is measured, and the high-bandwidth ring is not
+  implemented.
 
-### 6.3 Unified memory — a different axis, not a speed claim
+### 6.3 Unified memory capacity and the sharding threshold
 
-Per-chip capacity: H100 80 GB, H200 141 GB, Apple Ultra Studios 192 GB. The
-Apple advantage is not bandwidth (HBM3 wins outright) and not FLOPs — it is
-**sharding threshold**. A model that fits in one 192 GB unified address space
-needs no tensor parallelism, no `cudaMemcpy` choreography, and no NVLink
-budget. For fine-tunes ≤70B params and for long-context KV caches that spill
-on an 80 GB card, that is the difference between a one-box job and a cluster
-job.
+Per-chip memory capacity is 80 GB on H100, 141 GB on H200, and 192 GB on
+Apple Ultra-class Mac Studios. HBM3 holds a bandwidth advantage and H100
+holds a FLOP advantage; the Apple advantage is the capacity threshold above
+which a model must be sharded. A model that fits in one 192 GB unified
+address space requires no tensor parallelism, no host-to-device copy
+scheduling, and no NVLink bandwidth budget. For fine-tunes at or below 70B
+parameters, and for long-context KV caches that exceed 80 GB, that is the
+difference between a single-host job and a multi-host job.
 
-Cross those thresholds and the advantage evaporates. Below them, it is the
-cheapest capacity in the industry per watt.
+Above 192 GB the threshold advantage no longer applies.
 
-### 6.4 Software vs silicon — our own scorecard
+### 6.4 Status of software-bound and silicon-bound claims
 
 | Claim | Kind | Status |
 |---|---|---|
-| Beating Apple MPS FP32 with our FP16 GEMM | software | **done**, 21.22 vs 20.66 TFLOPS |
+| FP16 GEMM above Apple MPS FP32 on the same host | software | **done**, 21.22 against 20.66 TFLOPS at `4096³` |
 | 2.73× / 3.19× FlashAttention-2 speedups | software | **done**, same silicon, same v0.1 baseline |
-| 607.9 GB/s Q4_0 decode (~76% of peak) | software | **done**; GEMV-only caveat applies |
+| 607.9 GB/s Q4_0 decode, approximately 76% of the 800 GB/s peak | software | **done**, with the GEMV-only scope stated in § 3.1 |
 | Bitwise M-invariant KV decode on 4 NVIDIA arches | software | **done**, 0 differing bits |
 | FP8/SignSGD wire compression (4.0× / 31.0×) | software | **done**, 2-rank fork tests |
 | Portability of one ABI across Metal + CUDA + CPU + Windows | software | **done**, 304/304 exports, all suites green |
-| Closing the 70× per-chip FLOP gap | silicon | **never**; stated as such |
-| Winning interconnect-bound training | silicon + ecosystem | **no**; NVIDIA keeps this |
-| FP8 transformer-engine parity on Apple | silicon | **no**; emulation is roadmap |
+| Closing the approximately 70-times per-chip FLOP gap | silicon | out of reach of a software change |
+| Interconnect-bound training | silicon + ecosystem | **no**, NVLink-class bandwidth is absent |
+| FP8 transformer-engine parity on Apple | silicon | **no**, emulation is roadmap work |
 | M5 Metal 4 TensorOps throughput | silicon, untested | **pending hardware** |
 
-The pattern: every software line is done and receipted; every silicon line is
-conceded. That division is the point of the document.
-
-See [benchmarks.md](benchmarks.md) for full tables and reproduction commands,
-and [ROADMAP.md](../ROADMAP.md) for what is next and why.
+See [benchmarks.md](benchmarks.md) for the full tables and reproduction
+commands, and [ROADMAP.md](../ROADMAP.md) for planned work.
 
 ---
 
-## 7. What you give up by leaving CUDA
+## 7. Capabilities unavailable outside CUDA
 
-- **The world's best profilers.** `nsys` and `ncu` have no Apple equal.
-  Xcode's GPU profiler is good; `MTLCounters` works; neither is parity.
-- **A 15-year ecosystem.** Every tutorial, StackOverflow answer, and paper
-  artifact assumes CUDA. TensorCore is v0.2.0.
+- **Mature kernel profilers.** `nsys` and `ncu` have no Apple equivalent.
+  Xcode's GPU profiler and `MTLCounters` expose counters without the same
+  kernel-level analysis.
+- **A 15-year ecosystem.** Tutorials, StackOverflow answers, and paper
+  artifacts assume CUDA. TensorCore is at v0.2.0.
 - **NVLink-class interconnect.** See §5.
 - **Hopper/Blackwell FP8 and FP4 hardware paths on Apple.** See §5.
 - **Per-chip FLOPs.** See §6.1.
 
-## 8. What you get
+## 8. Capabilities provided by TensorCore
 
-- One C ABI, 304 symbols, that runs on Apple Silicon M1→M5, NVIDIA
-  `sm_80`→`sm_120`, portable CPU, macOS/Linux/Windows 11, and WASM.
-- A unified-memory model that deletes an entire class of bug on Apple.
-- Determinism as a feature, not an accident: bitwise M-invariant decode and
-  reference oracles beside every manifold optimizer.
-- Low-communication distributed training (DiLoCo, elastic, packed FP8 /
-  SignSGD) as a first-class part of the library rather than a framework hook.
-- Geometric optimizers with no CUDA-X counterpart at all.
-- Per-watt inference NVIDIA cannot match without changing silicon.
+- One C ABI of 304 symbols that runs on Apple Silicon M1 through M5,
+  NVIDIA `sm_80` through `sm_120`, portable CPU, macOS, Linux, Windows 11,
+  and WASM.
+- A unified-memory model that removes host-to-device copy errors on Apple.
+- Bitwise M-invariant paged decode and a bit-comparable reference oracle
+  beside every manifold optimizer.
+- Low-communication distributed training (DiLoCo, elastic rounds, packed
+  FP8 and SignSGD) provided by the library itself.
+- Geometric optimizers with no CUDA-X counterpart.
+- Per-watt inference efficiency of roughly 5 to 10 times the tokens per
+  joule, on the published M3 Max and H100 decode ranges in § 6.2.
 - A roadmap that labels each item silicon-bound or software-bound and
-  publishes the receipts for the software ones.
+  states the measurements behind the software ones.
 
-If your model fits in unified memory, or you want the same source to run on
-both vendors' GPUs with bit-reproducible decode, TensorCore is built for you.
-If your job is a 1024-GPU interconnect-bound pretraining run, it is not.
+TensorCore suits workloads that fit in unified memory and workloads that
+require the same source to run on both vendors' GPUs with bit-reproducible
+decode. It does not suit interconnect-bound pretraining at 1024-GPU scale.
 
 ---
 
