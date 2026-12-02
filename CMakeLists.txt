@@ -351,8 +351,10 @@ if(TC_ENABLE_METAL)
     # compilation by SDK version so the build succeeds either way; on newer
     # SDKs the async-kernel name simply isn't present in the metallib and the
     # host-side dispatch silently falls back to the sync path.
+    set(TC_METAL_EXTRA_FLAGS "")
     if(TC_SDK_VERSION VERSION_LESS "26.0")
         set(TC_HAVE_ASYNC_COPY ON)
+        list(APPEND TC_METAL_EXTRA_FLAGS -DTC_HAVE_ASYNC_COPY=1)
         list(APPEND TC_METAL_SOURCES
             ${CMAKE_CURRENT_SOURCE_DIR}/kernels/metal/gemm_async.metal
             ${CMAKE_CURRENT_SOURCE_DIR}/kernels/metal/gemm_async_128.metal
@@ -385,7 +387,7 @@ if(TC_ENABLE_METAL)
         STRICT_SOURCES ${TC_METAL_STRICT_SOURCES}
         OUTPUT  ${TC_METALLIB_PATH}
         STD     ${TC_METAL_STD}
-        FLAGS   -gline-tables-only
+        FLAGS   -gline-tables-only ${TC_METAL_EXTRA_FLAGS}
     )
 else()
     set(TC_HAVE_METAL4 OFF)

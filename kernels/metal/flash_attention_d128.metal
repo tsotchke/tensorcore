@@ -11,7 +11,9 @@
  *   - Branchless interior softmax fast path (99%+ of causal tiles) + #pragma unroll.
  */
 
+#ifdef TC_HAVE_ASYNC_COPY
 #include "metal_simdgroup_event.h"
+#endif
 #include <metal_stdlib>
 #include <metal_simdgroup>
 #include <metal_simdgroup_matrix>
@@ -126,6 +128,7 @@ kernel void tc_flash_attention_f16_d128(
     }
     if (first_block < last_block) {
         const uint kv_col0 = first_block * FA128_BC;
+#ifdef TC_HAVE_ASYNC_COPY
         if (kv_col0 + FA128_BC <= seq_kv) {
             if (sgid < 2) {
                 const uint col_off = sgid * 64;
@@ -137,6 +140,9 @@ kernel void tc_flash_attention_f16_d128(
         } else {
             coop_load_d128_h4(sK, K + k_base, kv_col0, seq_kv, tid);
         }
+#else
+        coop_load_d128_h4(sK, K + k_base, kv_col0, seq_kv, tid);
+#endif
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -160,7 +166,8 @@ kernel void tc_flash_attention_f16_d128(
         const uint kv_col0 = jblk * FA128_BC;
         const bool full_kv = (kv_col0 + FA128_BC <= seq_kv);
 
-        /* ----- Stage 1: Start async DMA of V[jblk] into sV while running QK^T ----- */
+        /* ----- Stage 1: Load V[jblk] into sV while running QK^T ----- */
+#ifdef TC_HAVE_ASYNC_COPY
         tc::simdgroup_event ev_v;
         if (full_kv) {
             if (sgid < 2) {
@@ -171,6 +178,9 @@ kernel void tc_flash_attention_f16_d128(
         } else {
             coop_load_d128_h4(sV, V + v_base, kv_col0, seq_kv, tid);
         }
+#else
+        coop_load_d128_h4(sV, V + v_base, kv_col0, seq_kv, tid);
+#endif
 
         /* ----- S = Q_reg @ sK^T (8x16 per simdgroup, zero sQ TG loads!) ----- */
         simdgroup_matrix<float, 8, 8> S_acc[FA128_TN_S];
@@ -250,16 +260,19 @@ kernel void tc_flash_attention_f16_d128(
             }
         }
 
-        /* Wait for V[jblk] DMA + sync sP/alpha_row writes across all 8 simdgroups. */
+        /* Wait for V[jblk] load + sync sP/alpha_row writes across all 8 simdgroups. */
+#ifdef TC_HAVE_ASYNC_COPY
         if (full_kv && sgid < 2) {
             tc::simdgroup_event::wait(1, &ev_v);
         }
+#endif
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        /* ----- Stage 2: Start async DMA of K[jblk+1] into sK while running rescale + PV ----- */
+        /* ----- Stage 2: Load K[jblk+1] into sK while running rescale + PV ----- */
         const uint next_blk = jblk + 1;
         const bool has_next = (next_blk < last_block);
         const uint next_col0 = next_blk * FA128_BC;
+#ifdef TC_HAVE_ASYNC_COPY
         const bool next_full = has_next && (next_col0 + FA128_BC <= seq_kv);
         tc::simdgroup_event ev_k;
         if (has_next) {
@@ -273,6 +286,11 @@ kernel void tc_flash_attention_f16_d128(
                 coop_load_d128_h4(sK, K + k_base, next_col0, seq_kv, tid);
             }
         }
+#else
+        if (has_next) {
+            coop_load_d128_h4(sK, K + k_base, next_col0, seq_kv, tid);
+        }
+#endif
 
         if (jblk > first_block) {
             bool any_r = false;
@@ -312,9 +330,11 @@ kernel void tc_flash_attention_f16_d128(
             }
         }
 
+#ifdef TC_HAVE_ASYNC_COPY
         if (next_full && sgid < 2) {
             tc::simdgroup_event::wait(1, &ev_k);
         }
+#endif
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
