@@ -86,10 +86,29 @@ int64_t tc_eshkol_available_backend_mask(void* ctx) {
     return (int64_t)caps.available_backend_mask;
 }
 
+int32_t tc_eshkol_supports_diloco(void* ctx) {
+    tc_runtime_capabilities caps;
+    if (!query_caps(ctx, TC_RUNTIME_CAPABILITIES_ABI_VERSION_CURRENT, &caps)) return 0;
+    return bool_to_i32(tc_runtime_capability_available(&caps, TC_CAPABILITY_DILOCO));
+}
+
+int32_t tc_eshkol_supports_diloco_capability_query(void* ctx) {
+    tc_runtime_capabilities caps;
+    if (!query_caps(ctx, TC_RUNTIME_CAPABILITIES_ABI_VERSION_CURRENT, &caps)) return 0;
+    return bool_to_i32(tc_runtime_capability_available(&caps, TC_CAPABILITY_DILOCO_CAPABILITY_QUERY));
+}
+
+int32_t tc_eshkol_supports_diloco_state_abi_v2(void* ctx) {
+    tc_runtime_capabilities caps;
+    if (!query_caps(ctx, TC_RUNTIME_CAPABILITIES_ABI_VERSION_CURRENT, &caps)) return 0;
+    return bool_to_i32(tc_runtime_capability_available(&caps, TC_CAPABILITY_DILOCO_STATE_ABI_V2));
+}
+
 int32_t tc_eshkol_dtype_f16(void)  { return (int32_t)TC_DTYPE_F16; }
 int32_t tc_eshkol_dtype_bf16(void) { return (int32_t)TC_DTYPE_BF16; }
 int32_t tc_eshkol_dtype_f32(void)  { return (int32_t)TC_DTYPE_F32; }
 int32_t tc_eshkol_dtype_i8(void)   { return (int32_t)TC_DTYPE_I8; }
+int32_t tc_eshkol_dtype_i32(void)  { return (int32_t)TC_DTYPE_I32; }
 
 static tc_dtype_t dtype_from_eshkol(int32_t dtype) {
     switch (dtype) {
@@ -163,7 +182,23 @@ int32_t tc_eshkol_device_supports_tensorops_m5(void* ctx) {
 void* tc_eshkol_buffer_alloc(void* ctx, int64_t bytes) {
     if (!ctx || bytes <= 0) return NULL;
     tc_buffer* buf = NULL;
-    if (tc_buffer_alloc((tc_context*)ctx, (size_t)bytes, &buf) != TC_OK) {
+    tc_status_t st = tc_buffer_alloc((tc_context*)ctx, (size_t)bytes, &buf);
+    normalize_status(st);
+    if (st != TC_OK) {
+        return NULL;
+    }
+    return buf;
+}
+
+void* tc_eshkol_buffer_from_ptr(void* ctx, void* ptr, int64_t bytes) {
+    if (!ctx || !ptr || bytes <= 0) {
+        normalize_status(TC_ERR_INVALID_ARG);
+        return NULL;
+    }
+    tc_buffer* buf = NULL;
+    tc_status_t st = tc_buffer_from_ptr((tc_context*)ctx, ptr, (size_t)bytes, &buf);
+    normalize_status(st);
+    if (st != TC_OK) {
         return NULL;
     }
     return buf;
@@ -250,6 +285,51 @@ int32_t tc_eshkol_attention_forward(void* ctx,
     desc.causal = causal != 0;
     desc.return_lse = false;
     desc.kv_heads = heads;
+
+    return normalize_status(tc_attention_forward((tc_context*)ctx,
+                                                 &desc,
+                                                 (const tc_buffer*)Q,
+                                                 (const tc_buffer*)K,
+                                                 (const tc_buffer*)V,
+                                                 (tc_buffer*)O,
+                                                 NULL));
+}
+
+int32_t tc_eshkol_attention_forward_ex(void* ctx,
+                                       void* Q,
+                                       void* K,
+                                       void* V,
+                                       void* O,
+                                       int32_t dtype,
+                                       int32_t batch,
+                                       int32_t heads,
+                                       int32_t kv_heads,
+                                       int32_t seq_q,
+                                       int32_t seq_kv,
+                                       int32_t head_dim,
+                                       double softmax_scale,
+                                       int32_t causal,
+                                       int32_t window_size,
+                                       const float* alibi_slopes) {
+    tc_dtype_t tc_dtype = dtype_from_eshkol(dtype);
+    if (tc_dtype != TC_DTYPE_F16 && tc_dtype != TC_DTYPE_BF16) {
+        return normalize_status(TC_ERR_UNSUPPORTED_DTYPE);
+    }
+    tc_attention_desc desc;
+    memset(&desc, 0, sizeof(desc));
+    desc.batch = batch;
+    desc.heads = heads;
+    desc.kv_heads = (kv_heads > 0) ? kv_heads : heads;
+    desc.seq_q = seq_q;
+    desc.seq_kv = seq_kv;
+    desc.head_dim = head_dim;
+    desc.io_dtype = tc_dtype;
+    desc.accum_dtype = TC_DTYPE_F32;
+    desc.softmax_scale = (float)softmax_scale;
+    desc.causal = causal != 0;
+    desc.return_lse = false;
+    desc.window_size = window_size;
+    desc.alibi_slopes = alibi_slopes;
 
     return normalize_status(tc_attention_forward((tc_context*)ctx,
                                                  &desc,

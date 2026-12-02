@@ -728,6 +728,22 @@ if _lib is not None:
     _lib.tc_eshkol_dtype_f32.restype = c_int
     _lib.tc_eshkol_dtype_i8.argtypes = []
     _lib.tc_eshkol_dtype_i8.restype = c_int
+    _lib.tc_eshkol_dtype_i32.argtypes = []
+    _lib.tc_eshkol_dtype_i32.restype = c_int
+    _lib.tc_eshkol_supports_diloco.argtypes = [c_void_p]
+    _lib.tc_eshkol_supports_diloco.restype = c_int
+    _lib.tc_eshkol_supports_diloco_capability_query.argtypes = [c_void_p]
+    _lib.tc_eshkol_supports_diloco_capability_query.restype = c_int
+    _lib.tc_eshkol_supports_diloco_state_abi_v2.argtypes = [c_void_p]
+    _lib.tc_eshkol_supports_diloco_state_abi_v2.restype = c_int
+    _lib.tc_eshkol_buffer_from_ptr.argtypes = [c_void_p, c_void_p, c_int64]
+    _lib.tc_eshkol_buffer_from_ptr.restype = c_void_p
+    _lib.tc_eshkol_attention_forward_ex.argtypes = [
+        c_void_p, c_void_p, c_void_p, c_void_p, c_void_p,
+        c_int, c_int, c_int, c_int, c_int, c_int, c_int,
+        c_double, c_int, c_int, c_void_p
+    ]
+    _lib.tc_eshkol_attention_forward_ex.restype = c_int
     _lib.tc_eshkol_init.argtypes = []
     _lib.tc_eshkol_init.restype = c_void_p
     _lib.tc_eshkol_shutdown.argtypes = [c_void_p]

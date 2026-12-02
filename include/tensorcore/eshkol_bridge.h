@@ -31,11 +31,17 @@ int64_t     tc_eshkol_available_capability_mask(void* ctx);
 int64_t     tc_eshkol_compiled_backend_mask(void* ctx);
 int64_t     tc_eshkol_available_backend_mask(void* ctx);
 
+/* Eshkol v1.4.0 DiLoCo capability projections (derived from v1 runtime mask). */
+int32_t     tc_eshkol_supports_diloco(void* ctx);
+int32_t     tc_eshkol_supports_diloco_capability_query(void* ctx);
+int32_t     tc_eshkol_supports_diloco_state_abi_v2(void* ctx);
+
 /* Dynamic dtype enum accessors (compiled from tensorcore/dtype.h). */
 int32_t     tc_eshkol_dtype_f16(void);
 int32_t     tc_eshkol_dtype_bf16(void);
 int32_t     tc_eshkol_dtype_f32(void);
 int32_t     tc_eshkol_dtype_i8(void);
+int32_t     tc_eshkol_dtype_i32(void);
 
 /* Return the active backend device name for an Eshkol tensorcore context. */
 const char* tc_eshkol_device_name(void* ctx);
@@ -51,6 +57,7 @@ int32_t     tc_eshkol_device_supports_i8(void* ctx);
 int32_t     tc_eshkol_device_supports_tensorops_m5(void* ctx);
 
 void*       tc_eshkol_buffer_alloc(void* ctx, int64_t bytes);
+void*       tc_eshkol_buffer_from_ptr(void* ctx, void* ptr, int64_t bytes);
 int32_t     tc_eshkol_buffer_free(void* ctx, void* buf);
 void*       tc_eshkol_buffer_map(void* buf);
 int64_t     tc_eshkol_buffer_size(void* buf);
@@ -80,6 +87,23 @@ int32_t     tc_eshkol_attention_forward(void* ctx,
                                         int32_t head_dim,
                                         double softmax_scale,
                                         int32_t causal);
+
+int32_t     tc_eshkol_attention_forward_ex(void* ctx,
+                                           void* Q,
+                                           void* K,
+                                           void* V,
+                                           void* O,
+                                           int32_t dtype,
+                                           int32_t batch,
+                                           int32_t heads,
+                                           int32_t kv_heads,
+                                           int32_t seq_q,
+                                           int32_t seq_kv,
+                                           int32_t head_dim,
+                                           double softmax_scale,
+                                           int32_t causal,
+                                           int32_t window_size,
+                                           const float* alibi_slopes);
 
 const char* tc_eshkol_last_backend(void);
 int32_t     tc_eshkol_last_backend_code(void);

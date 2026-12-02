@@ -15,12 +15,15 @@
 (provide tc-adapter-available? tc-adapter-status
          tc-runtime-capabilities-abi-version
          tc-runtime-capabilities-status tc-runtime-capabilities
+         tc-supports-diloco? tc-supports-diloco-capability-query?
+         tc-supports-diloco-state-abi-v2?
          tc-last-status
          tc-init tc-shutdown tc-device-info
          tc-device-name
-         tc-buffer-alloc tc-buffer-free tc-buffer-map tc-buffer-size
+         tc-buffer-alloc tc-buffer-from-ptr tc-buffer-free
+         tc-buffer-map tc-buffer-size
          tc-gemm tc-gemm-fp16 tc-gemm-fp32 tc-gemm-bf16
-         tc-attention-forward
+         tc-attention-forward tc-attention-forward-ex
          tc-last-backend tc-last-backend-name
          tc-version tc-status-string)
 
@@ -33,6 +36,9 @@
 (extern i64 __tc-available-capability-mask ptr :real tc_eshkol_available_capability_mask)
 (extern i64 __tc-compiled-backend-mask ptr :real tc_eshkol_compiled_backend_mask)
 (extern i64 __tc-available-backend-mask ptr :real tc_eshkol_available_backend_mask)
+(extern i32 __tc-supports-diloco ptr :real tc_eshkol_supports_diloco)
+(extern i32 __tc-supports-diloco-capability-query ptr :real tc_eshkol_supports_diloco_capability_query)
+(extern i32 __tc-supports-diloco-state-abi-v2 ptr :real tc_eshkol_supports_diloco_state_abi_v2)
 
 (extern ptr __tc-init :real tc_eshkol_init)
 (extern i32 __tc-shutdown ptr :real tc_eshkol_shutdown)
@@ -45,6 +51,7 @@
 (extern i32 __tc-device-supports-tensorops-m5 ptr :real tc_eshkol_device_supports_tensorops_m5)
 
 (extern ptr __tc-buffer-alloc ptr i64 :real tc_eshkol_buffer_alloc)
+(extern ptr __tc-buffer-from-ptr ptr ptr i64 :real tc_eshkol_buffer_from_ptr)
 (extern i32 __tc-buffer-free ptr ptr :real tc_eshkol_buffer_free)
 (extern ptr __tc-buffer-map ptr :real tc_eshkol_buffer_map)
 (extern i64 __tc-buffer-size ptr :real tc_eshkol_buffer_size)
@@ -53,9 +60,11 @@
 (extern i32 __tc-dtype-bf16 :real tc_eshkol_dtype_bf16)
 (extern i32 __tc-dtype-f32 :real tc_eshkol_dtype_f32)
 (extern i32 __tc-dtype-i8 :real tc_eshkol_dtype_i8)
+(extern i32 __tc-dtype-i32 :real tc_eshkol_dtype_i32)
 
 (extern i32 __tc-gemm ptr i32 ptr ptr ptr i32 i32 i32 double double i32 i32 :real tc_eshkol_gemm)
 (extern i32 __tc-attention-forward ptr ptr ptr ptr ptr i32 i32 i32 i32 i32 double i32 :real tc_eshkol_attention_forward)
+(extern i32 __tc-attention-forward-ex ptr ptr ptr ptr ptr i32 i32 i32 i32 i32 i32 i32 double i32 i32 ptr :real tc_eshkol_attention_forward_ex)
 (extern i32 __tc-last-backend :real tc_eshkol_last_backend_code)
 (extern ptr __tc-last-backend-name :real tc_eshkol_last_backend)
 (extern ptr __tc-version :real tc_eshkol_version)
@@ -91,6 +100,15 @@
               (cons 'available-backends (__tc-available-backend-mask ctx)))
         '())))
 
+(define (tc-supports-diloco? ctx)
+  (= (__tc-supports-diloco ctx) 1))
+
+(define (tc-supports-diloco-capability-query? ctx)
+  (= (__tc-supports-diloco-capability-query ctx) 1))
+
+(define (tc-supports-diloco-state-abi-v2? ctx)
+  (= (__tc-supports-diloco-state-abi-v2 ctx) 1))
+
 (define (tc-init)
   "Initialize the tensorcore context. Returns an opaque context handle."
   (__tc-init))
@@ -121,6 +139,10 @@
   "Allocate a GPU buffer; returns an opaque handle."
   (__tc-buffer-alloc ctx bytes))
 
+(define (tc-buffer-from-ptr ctx ptr bytes)
+  "Zero-copy wrap of externally-owned page-aligned memory."
+  (__tc-buffer-from-ptr ctx ptr bytes))
+
 (define (tc-buffer-free ctx buf)
   (__tc-buffer-free ctx buf))
 
@@ -143,6 +165,7 @@
         ((eq? dtype 'bf16) (__tc-dtype-bf16))
         ((eq? dtype 'f32) (__tc-dtype-f32))
         ((eq? dtype 'i8) (__tc-dtype-i8))
+        ((eq? dtype 'i32) (__tc-dtype-i32))
         (else -1)))
 
 (define (tc-gemm ctx dtype A B C M N K
@@ -170,12 +193,19 @@
 (define (tc-attention-forward ctx Q K V O
                               batch heads seq-q seq-kv head-dim
                               softmax-scale causal?)
-  "Fused scaled-dot-product attention forward. fp16 IO, fp32 accum.
-   head-dim must be 64 (v0.1)."
+  "Fused scaled-dot-product attention forward. fp16 IO, fp32 accum."
   (__tc-attention-forward ctx Q K V O
                           batch heads seq-q seq-kv head-dim
                           softmax-scale
                           (if causal? 1 0)))
+
+(define (tc-attention-forward-ex ctx Q K V O dtype
+                                 batch heads kv-heads seq-q seq-kv head-dim
+                                 softmax-scale causal? window-size alibi-slopes)
+  "Extended FlashAttention-2 forward with explicit dtype, GQA, sliding window, and ALiBi."
+  (__tc-attention-forward-ex ctx Q K V O (tc-dtype-code dtype)
+                             batch heads kv-heads seq-q seq-kv head-dim
+                             softmax-scale (if causal? 1 0) window-size alibi-slopes))
 
 ;;; ----------------------------------------------------------------
 ;;;  Diagnostics
