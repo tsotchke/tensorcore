@@ -431,247 +431,436 @@ examples/   hello_gemm.c, gguf_inspect.c
    at init) and the buffer pool (empty: it fills as you allocate).
 8. Assemble the capability bitmasks.
 
-The pool is keyed by power-of-2 size class. On allocation:
+`tc_init` is idempotent — a second call returns `TC_ERR_ALREADY_INITIALIZED` —
+and safe from multiple threads; the global context is guarded.
 
-1. Round the requested size up to the next power-of-2 class.
-2. If the bucket has a free buffer, pop the most recent (LIFO; warm).
-3. Otherwise, `[device newBufferWithLength: storageMode:Shared]`.
-4. Wrap in `tc_buffer*` and return.
+**`tc_shutdown`**: drain pending command buffers on the default stream, release
+the pipeline cache, release the buffer pool, drop the command queue and device.
+The handle is invalid afterwards; a later `tc_init` yields a fresh context.
 
-`tc_buffer_free` returns the buffer to its bucket; nothing is released back
-to Metal until `tc_shutdown`.
+### 6.2 Pipeline cache
 
-Memory is `MTLStorageModeShared` — unified memory, CPU-mappable. Reads and
-writes from the CPU are coherent without explicit synchronization on Apple
-Silicon (per Apple's documented memory model for `Shared` storage on UMA
-parts).
+Compiling an `MTLComputePipelineState` from an `MTLFunction` costs ~5-50 ms,
+far too slow per call. `lib/core/pipeline_cache.mm` compiles each kernel at
+most once, keyed by:
 
-### `tc_gemm` (lib/ops/gemm.mm)
+- function name (e.g. `gemm_f16_64x64`), and
+- the **set of function-constant values** bound to it.
 
-1. Validate shapes (`M, N, K > 0`, leading dims sensible).
-2. Decide a kernel based on (dtype, family, shape):
-   - fp16/fp32 + Apple7+ → `gemm_simdgroup` 64×64 tile
-   - bf16 + Apple9+ → `gemm_simdgroup_bf16` variant
-   - bf16 + Apple7..8 → fallback path: bit-cast bf16↔fp32, call fp32 kernel
-   - i8 on every Apple family → tested MPS i8→fp32→i32 fallback
-   - 128×128 tile if `TC_USE_128_TILE=1` and shape supports it
-   - M5 + SDK 26+ + tensorops on → `mpp::tensor_ops::matmul2d` path
-   - shape outside kernel coverage → MPS fallback
-   - if all GPU paths fail → Accelerate (`cblas_sgemm`)
-3. Get the `MTLComputePipelineState` from the cache.
-4. Encode buffers, dispatch threadgroups.
-5. Commit and wait (sync) or hand the command buffer to the stream's
-   pending buffer (async).
-6. `tc_record_dispatch(...)` so the caller can introspect and optionally trace.
-
-The same pattern applies to attention, training, conv, and quantized
-ops — the kernel lookup and fallback ladder differ, but the structure is
-identical.
-
-### `tc_shutdown`
-
-1. Drain pending command buffers on the default stream.
-2. Release the pipeline cache (kernels are reclaimed by Metal).
-3. Release the buffer pool — Metal frees the underlying memory.
-4. Drop the command queue and device.
-
-After `tc_shutdown`, the context handle is invalid. A subsequent `tc_init`
-returns a fresh context.
-
-## Autotune
-
-`lib/core/autotune.cpp` is the host-side heuristic that picks GEMM and
-attention tile shapes per `(family, dtype, M, N, K)`. The internal
-surface:
-
-- `tc_autotune_gemm_tile_for_family(family, dtype, M, N, K)` — returns a
-  `tc_gemm_tile` (BM/BN/BK, simdgroup layout) recommended for the input.
-- `tc_autotune_attention_tile_for_family(family, head_dim)` — returns a
-  `tc_attention_tile` (Br, Bc, K-block size) sized to the threadgroup
-  memory budget at that head_dim.
-- `tc_autotune_run_sweep(...)`, `tc_autotune_load_cache(...)`,
-  `tc_autotune_save_cache(...)` — the per-host sweep that fills the
-  cache; persisted in a small JSON file the runtime reads at init.
-
-The autotune surface is **not public** (these symbols live in
-`lib/core/autotune.cpp`, not `include/`). External callers should not
-depend on it; it exists so `lib/ops/gemm.mm` and `lib/ops/attention.mm`
-can make uniform, hardware-aware tile decisions without inlining the
-heuristic at every dispatch site.
-
-## The pipeline cache
-
-`lib/core/pipeline_cache.mm` is the key infrastructure for dispatch
-performance. Compiling an `MTLComputePipelineState` from a `MTLFunction` is
-~5-50 ms — far too slow for per-call. We compile each kernel at most once,
-keyed by:
-
-- function name (`@"gemm_f16_64x64"`)
-- function constants set (causal flag, transpose flags, dtype constants)
-
-The cache is a dictionary; entries are added on first use and live for the
-process lifetime. The `function_constant` mechanism is how we compile one
-`.metal` source into many specialized pipelines without `#define` recompiles.
-
-## Function constants — Metal's compile-time switches
-
-A Metal function constant looks like:
+Entries live for the process lifetime. Function constants are how one `.metal`
+source becomes many specialized pipelines with no runtime branches and no
+preprocessor games:
 
 ```metal
-constant bool g_causal      [[function_constant(0)]];
-constant bool g_use_lse     [[function_constant(1)]];
-constant uint g_head_dim    [[function_constant(2)]];
+constant bool g_causal   [[function_constant(0)]];
+constant bool g_use_lse  [[function_constant(1)]];
+constant uint g_head_dim [[function_constant(2)]];
 ```
 
-At pipeline-creation time the host passes an `MTLFunctionConstantValues` to
-the function, and Metal specializes the SPIR/AIR. The same `.metal` source
-becomes a *causal D=64 with LSE* pipeline or *non-causal D=128 without LSE*
-pipeline, with no runtime branches and no preprocessor games.
+The host binds an `MTLFunctionConstantValues` at pipeline creation and Metal
+specializes the AIR. We use this for `gemm_simdgroup.metal` (dtype,
+transpose_a, transpose_b), `flash_attention.metal` (causal, use_lse,
+use_window, use_alibi), and `gemm_quantized.metal` (quant format). It is the
+Metal-native analogue of CUDA template instantiation.
 
-We use function constants for:
+### 6.3 Buffer pool
 
-- `gemm_simdgroup.metal`: dtype, transpose_a, transpose_b
-- `flash_attention.metal`: causal, use_lse, use_window, use_alibi
-- `gemm_quantized.metal`: quant format
+`lib/core/buffer_pool.mm`, keyed by power-of-2 size class:
 
-This is the Metal-native answer to CUDA's `__device__ template` instantiation.
+1. Round the request up to the next power-of-2 class.
+2. If the bucket has a free buffer, pop the most recent (LIFO, so it is warm).
+3. Otherwise `[device newBufferWithLength: options:MTLResourceStorageModeShared]`.
+4. Wrap in `tc_buffer*`.
 
-## The fallback ladder
+`tc_buffer_free` returns the buffer to its bucket; nothing goes back to Metal
+until `tc_shutdown`. Storage is `MTLStorageModeShared` — unified memory,
+CPU-mappable, coherent without explicit synchronization on Apple Silicon per
+Apple's documented memory model for `Shared` storage on UMA parts. CUDA buffers
+are managed memory (`lib/cuda/buffer.cpp`) so the same `tc_buffer_map` contract
+holds. See [memory_model.md](memory_model.md).
 
-Every op has a backend ordering. For GEMM:
+### 6.4 Autotune
+
+`lib/core/autotune.cpp` is the host-side heuristic that picks tile shapes:
+
+- `tc_autotune_gemm_tile_for_family(family, dtype, M, N, K)` -> `tc_gemm_tile`
+  (BM/BN/BK plus simdgroup layout).
+- `tc_autotune_attention_tile_for_family(family, head_dim)` ->
+  `tc_attention_tile` (Br, Bc, K-block) sized to the threadgroup-memory budget
+  at that head_dim.
+- `tc_autotune_run_sweep(...)`, `tc_autotune_load_cache(...)`,
+  `tc_autotune_save_cache(...)` — the per-host sweep, persisted as a small JSON
+  file read at init. `TC_AUTOTUNE` controls it at runtime.
+
+**This surface is not public.** These symbols live in `lib/core/autotune.cpp`,
+not in `include/`, and are not part of the 304 exports. They exist so
+`lib/ops/gemm.mm` and `lib/ops/attention.mm` can make uniform, hardware-aware
+tile decisions without inlining the heuristic at every dispatch site.
+
+### 6.5 Memory tiers and checkpointing
+
+`memory_tier.h` describes a five-level residency ladder:
 
 ```
-simdgroup_matrix  ←  best public floating-point path, M-series Apple7+
-   ↓ kernel not available
-tensorops_m5       ←  M5 / Apple10 + SDK 26+ specifically
-   ↓ shape not handled by kernels
-mps                ←  MPSMatrix on the GPU
-   ↓ MPS rejected the call
-accelerate_cpu     ←  cblas_sgemm; always works; slowest
+  L0  TC_TIER_L0_DEVICE        GPU VRAM, or Apple unified RAM
+  L1  TC_TIER_L1_HOST_RAM      system RAM, NUMA-local
+  L2  TC_TIER_L2_REMOTE_RAM    peer RAM over RDMA / TCP
+  L3  TC_TIER_L3_LOCAL_NVME    local NVMe            (TC_NVME_TIER_DIR)
+  L4  TC_TIER_L4_REMOTE_NVME   NVMe-oF / shared FS
 ```
 
-`tc_last_backend()` reports which path served the most recent compute
-dispatch on this thread. This is how you
-diagnose "why is this slow?": if you see `TC_BACKEND_MPS` or
-`TC_BACKEND_ACCELERATE_CPU` on a path you expected
-`TC_BACKEND_SIMDGROUP_MATRIX`, you found a kernel-coverage gap.
+Callers hint intent (`TC_TIER_HINT_HOT/WARM/COLD/ICE`) rather than naming a
+tier; `tc_buffer_promote_async` / `tc_buffer_demote_async` /
+`tc_buffer_tier_sync` do the migration, and `tc_memory_tier_usage` reports
+per-tier bytes.
 
-For attention on Metal builds, only the SIMDGROUP path exists today;
-unsupported D values return `TC_ERR_UNSUPPORTED_DTYPE` rather than
-falling back. CPU-only builds use the portable attention implementation.
+Activation checkpointing (`checkpoint.h`) sits on top of this, and in v0.2.0 the
+two subsystems are **integrated** rather than independent:
 
-Training, Conv2D, quantized kernels, attention, GEMM, TensorOps, and the
-portable CPU implementations all record their serving backend. Metadata,
-memory-tier, checkpoint, and distributed-control calls intentionally do
-not change it.
+```
+  tc_checkpoint_register(buf, recompute_fn, user_data)
+        |
+        |  tc_checkpoint_discard(id)
+        v                                      L0 resident bytes -= size(buf)
+  +------------+                               (memory_tier.cpp accounting)
+  | discarded  |  tc_checkpoint_is_resident()==0
+  +-----+------+
+        |  tc_checkpoint_realize(id)  -> recompute_fn(user_data)
+        v                                      L0 resident bytes += size(buf)
+  +------------+
+  | resident   |  tc_checkpoint_is_resident()==1
+  +------------+
+```
 
-## Streams
+`checkpoint.cpp` calls into `memory_tier.cpp` on every discard and realize, so
+`tc_memory_tier_usage(ctx, TC_TIER_L0_DEVICE, ...)` stays truthful under
+checkpointing. Counters — `tc_checkpoint_total_bytes_discarded`,
+`tc_checkpoint_count_resident`, `tc_checkpoint_count_discarded` — are the
+observable side of that contract. See [observability.md](observability.md).
 
-A `tc_stream` corresponds to an MTLCommandBuffer that stays open across
-dispatches. The async API (`tc_gemm_async`, `tc_attention_forward_async`,
-`tc_gemv_quantized_async`) encodes into the stream's pending buffer without
-committing. `tc_stream_sync` commits and waits.
+### 6.6 The dispatch ladder
 
-This matters for inference: the Q4_0 7B decode harness reaches
-**186 tok/s @ 632 GB/s** on M2 Ultra when GEMVs are batched into a single
-stream — ~85% of theoretical LPDDR5 bandwidth, ~3× llama.cpp's published
-numbers on the same chip. Without the stream, the command-buffer round
-trip dominates the cheap GEMVs and tokens/sec collapses.
+Every op has a backend ordering, and the backend that actually served the call
+is always observable. GEMM, in full:
 
-The default stream (NULL passed to a non-async API) commits and waits on
-every call; it exists for ergonomics, not performance.
+```
+  tc_gemm(desc, A, B, C)
+      |
+      | validate: M,N,K > 0; leading dims consistent; dtypes supported
+      v
+  +-- CUDA build and tc_cuda_is_active() ------------------------------+
+  |   all pointers managed/device?  -> cublas_sgemm_managed (no copy)  |
+  |   otherwise                     -> staged cudaMalloc + H2D/D2H     |
+  |   fp16                          -> cublasGemmEx TENSOR_OP          |
+  |                                       => TC_BACKEND_CUDA           |
+  +-- HIP build and tc_hip init ok ------------------------------------+
+  |   hipBLAS                             => TC_BACKEND_HIP            |
+  +-- Metal build -----------------------------------------------------+
+  |   fp16/fp32, Apple7+          -> gemm_simdgroup 64x64              |
+  |   bf16, Apple9+               -> native bf16 simdgroup variant     |
+  |   bf16, Apple7..8             -> bit-cast bf16<->fp32, fp32 kernel |
+  |   large shapes (>= 3072^2)    -> BK=16 double-buffered async DMA   |
+  |   TC_USE_128_TILE=1           -> 128x128 tile                      |
+  |                                       => TC_BACKEND_SIMDGROUP_MATRIX
+  |   M5/Apple10 + SDK 26+ + TensorOps on                              |
+  |                               -> mpp::tensor_ops::matmul2d         |
+  |                                       => TC_BACKEND_TENSOROPS_M5   |
+  |   i8, or shape outside kernel coverage                             |
+  |                               -> MPSMatrix  => TC_BACKEND_MPS      |
+  +-- CPU -------------------------------------------------------------+
+  |   AVX2 / AMX / NEON / CBLAS / reference                            |
+  |         => TC_BACKEND_PORTABLE_CPU or TC_BACKEND_ACCELERATE_CPU    |
+  +-- extended precision ----------------------------------------------+
+      SF64 emulation   => TC_BACKEND_SF64_EMULATED
+      Ozaki-II exact   => TC_BACKEND_OZAKI_II
+```
 
-## Distributed
+`tc_backend_t` enumerates all of these: `NONE`(0), `SIMDGROUP_MATRIX`(1),
+`TENSOROPS_M5`(2), `MPS`(3), `ACCELERATE_CPU`(4), `SF64_EMULATED`(5),
+`OZAKI_II`(6), `PORTABLE_CPU`(7), `METAL_COMPUTE`(8), `CUDA`(9), `HIP`(10).
+`tc_last_backend()` reports which one served the most recent compute dispatch
+**on this thread**; `tc_backend_name()` renders it.
 
-`lib/distributed/distributed.mm` is the dispatch layer; `ring_local.mm` is
-the single-host implementation. Backend enum:
+This is the first thing to check when something is slower than expected: seeing
+`TC_BACKEND_MPS` or `TC_BACKEND_ACCELERATE_CPU` where you expected
+`TC_BACKEND_SIMDGROUP_MATRIX` means you found a kernel-coverage gap, not a
+tuning problem.
 
-- `TC_DIST_SINGLE`: no-op all-reduce. `world_size=1` always succeeds; useful
-  for testing the API and exercising the Eshkol bindings without a cluster.
-- `TC_DIST_RING`: TB5 ring (phase v0.5, depends on macOS 26.2+ JACCL).
-- `TC_DIST_GLOO`: TCP fallback over Ethernet for default Apple and
-  portable CPU builds; TB5-class high-throughput transport work remains
-  v0.5.
+GEMM, attention, training, conv2d, quantized, TensorOps, and the portable CPU
+implementations all record their serving backend. Metadata, memory-tier,
+checkpoint, and distributed-control calls intentionally leave it unchanged.
 
-The single-host ring is exercised two ways in tests:
+Attention has a deliberately shorter ladder: on Metal builds only the simdgroup
+path exists, and an unsupported head dimension returns
+`TC_ERR_UNSUPPORTED_DTYPE` rather than silently falling back to something
+slower. CPU-only builds use the portable attention implementation.
 
-- `tests/test_distributed_ring.c`: threads + shared memory (correctness of
-  the algorithm).
-- `tests/test_distributed_ring_fork.c`: `fork()` + socketpairs (the real
-  topology that the TB5 backend will use; transport swaps from
-  socketpair to TB5/RDMA).
+### 6.7 Streams
 
-Bit-exact validated for 4 ranks × 1024 fp32.
+A `tc_stream` is an `MTLCommandBuffer` that stays open across dispatches. The
+async APIs (`tc_gemm_async`, `tc_attention_forward_async`,
+`tc_gemv_quantized_async`, `tc_attention_decode_splitk_encode`) encode into the
+stream's pending buffer without committing; `tc_stream_sync` commits and waits.
 
-## Eshkol bridge
+This is decisive for decode. The Q4_0 7B harness reaches **186 tok/s @
+632 GB/s** on M2 Ultra when GEMVs are batched into one stream — about 85% of
+theoretical LPDDR5 bandwidth. Without the stream, the command-buffer round trip
+dominates the cheap GEMVs and tokens/sec collapses. The default stream (passing
+`NULL` to a non-async API) commits and waits on every call; it exists for
+ergonomics, not performance. See [inference.md](inference.md).
 
-`eshkol/tensorcore.esk` is the runtime bridge. It declares `__tc-*` names
-through Eshkol's `extern` form and links them to the `tc_eshkol_*` C helpers
-exported by `libtensorcore`. `eshkol/bridge/tensorcore_codegen.cpp` remains as
-an optional raw-ABI declaration file for compiler-side integrations. See
-[eshkol_integration.md](eshkol_integration.md) and `eshkol/bridge/INTEGRATION.md`
-for the usage steps.
+### 6.8 Distributed
 
-## Build-time gates
+```
+  +-------------------------------------------------------------+
+  |  tc_allreduce / tc_broadcast / tc_allgather / tc_barrier    |
+  +------------------------------+------------------------------+
+                                 v
+  +-------------------------------------------------------------+
+  |  distributed.mm / distributed_cpu.cpp  (backend dispatch)   |
+  +------+---------------------+----------------------+---------+
+         v                     v                      v
+  TC_DIST_SINGLE        TC_DIST_RING           TC_DIST_GLOO
+  no-op, world=1        single-host ring       TCP over Ethernet
+  (API + bindings       (ring_local.mm;        (gloo_tcp.cpp)
+   exercise path)        TB5 transport is          |
+                         roadmap, not v0.2.0)      v
+                                            +-------------------+
+                                            | DiLoCo v2         |
+                                            | mesh collectives  |
+                                            | transport auth    |
+                                            +-------------------+
+```
 
-Two SDK gates and three CMake options shape the build:
+**Gloo TCP** (`gloo_tcp.cpp`) is the production multi-host transport in v0.2.0.
+`TC_GLOO_RING` / `TC_GLOO_NO_RING` select ring vs. direct,
+`TC_GLOO_RING_CONNECT_TIMEOUT_MS` bounds rendezvous,
+`TC_GLOO_ADVERTISE_HOST(S)` controls the address a rank publishes, and
+`TC_GLOO_TRACE` logs the handshake.
+
+**DiLoCo v2** (`diloco.cpp`, `diloco.h`) is the low-communication outer
+optimizer. The config struct grew a `quorum_floor` field in ABI v2; the legacy
+32-byte `tc_diloco_config` prefix is preserved so `tc_diloco_init` keeps working
+unchanged, and the versioned/sized `tc_diloco_init_ex` takes the 36-byte v2
+config. Packed on-wire compression is wired through both the regular
+(`tc_gloo_packed_allreduce`) and dropout-tolerant elastic
+(`tc_gloo_diloco_elastic_step`) paths:
+
+| Mode | Wire reduction | 2-rank fork-test payload |
+|---|---|---|
+| dense fp32 | 1.0x | 4096 B |
+| `TC_DILOCO_COMPRESS_FP8` (E4M3 + error feedback) | **4.0x** | 1028 B |
+| `TC_DILOCO_COMPRESS_SIGNSGD` (1-bit + mean-abs scale + error feedback) | **31.0x** | 132 B |
+
+Elastic quorum tolerates ranks joining and leaving mid-round, floored by
+`quorum_floor`. Two correctness fixes define the v0.2.0 behaviour: Euclidean and
+Lorentz outer-Adam moments now persist across rounds, and
+`stop_elastic_peer` closes a late-write divergence in elastic membership —
+covered by a deterministic 3-rank `late-write-drop` two-round survivor
+convergence regression. `TC_DILOCO_ROUND_IDLE_TIMEOUT_SEC` bounds a stalled
+round.
+
+**Mesh collectives** (`mesh_collective.cpp`) layer group management, tagged
+collectives with explicit tag release, and algorithm selection
+(`TC_MESH_ALLREDUCE_ALGORITHM` forces centralized, all_to_all, or auto) on top
+of the transport. `tc_mesh_group_init_authenticated` binds a transport identity
+from `transport_auth.h`.
+
+The single-host ring is exercised two ways:
+`tests/test_distributed_ring.c` (threads + shared memory, algorithm
+correctness) and `tests/test_distributed_ring_fork.c` (`fork()` +
+socketpairs — the real process topology a hardware transport would swap into).
+Bit-exact validated for 4 ranks x 1024 fp32.
+
+See [distributed.md](distributed.md), [diloco.md](diloco.md),
+[transport_auth.md](transport_auth.md),
+[mesh_resource_scheduler.md](mesh_resource_scheduler.md), and
+[training_loop.md](training_loop.md).
+
+### 6.9 Riemannian and quantum ops
+
+tensorcore carries first-class non-Euclidean geometry rather than leaving it to
+callers. Manifolds: Poincaré ball, Lorentz hyperboloid, sphere, torus, Stiefel,
+Lie groups, and arbitrary product manifolds, each with metric tensor, exponential
+and logarithmic maps, parallel transport, and geodesic distance. Holonomic ops
+cover curvature-aware transport. `riemannian_adam.h` provides the matching
+optimizers (Euclidean, Lorentz, Stiefel, Poincaré).
+
+Two v0.2.0 hardening items are worth knowing about if you depend on these:
+
+- The CUDA `riemannian_adam_lorentz_kernel` had a multi-warp `vr[0]` race for
+  `D > 32`; it is fixed in `lib/cuda/riemannian_adam.cu`.
+- Stiefel polar retraction (`lib/ops/riemannian_adam_cpu.cpp`) now uses
+  Frobenius-norm scaling with a convergence-checked Newton-Schulz iteration and
+  a twice-reorthogonalized modified Gram-Schmidt fallback for ill-conditioned
+  matrices. Zero, non-finite, and rank-deficient inputs are rejected outright
+  with `TC_ERR_INVALID_ARG` instead of returning quiet garbage.
+
+Quantum ops cover state-vector gate application (`quantum_gates.h`),
+density-matrix evolution and measurement (`density_matrix.h`), and the two
+attention variants built on them (`quantum_attention.h`,
+`phase_attention.h`). See [riemannian_and_quantum.md](riemannian_and_quantum.md)
+and [numerics.md](numerics.md).
+
+### 6.10 GLC-UNI1 heterogeneous KV decode and async compaction
+
+`include/tensorcore/glc_kv_decode.h` is the paged decode path for
+heterogeneous-precision KV caches. The binary layout of
+`tc_glc_kv_page_desc_t` matches `qllm_glc_kv_page_desc_t`, so a consumer's page
+table can be handed over without translation.
+
+Each page carries **independent formats** for its three payloads — RoPE'd keys,
+non-RoPE'd keys, and values — drawn from five formats: `FP32`, `Q8_0`, `TQ4`,
+`TQ3`, `TQ2P5`. The key split is asymmetric (`64/192/256`, 4 KV heads against
+24 Q heads), and QK-norm plus an output gate are optional.
+
+```
+  page table (mixed precision, newest pages highest fidelity)
+  +---------+---------+---------+---------+---------+
+  | page 0  | page 1  | page 2  | page 3  | page 4  |
+  | k_rope  | k_rope  | k_rope  | k_rope  | k_rope  |
+  |  TQ2P5  |  TQ3    |  TQ4    |  Q8_0   |  FP32   |
+  | k_nope  | k_nope  | k_nope  | k_nope  | k_nope  |
+  |  TQ2P5  |  TQ3    |  TQ4    |  Q8_0   |  FP32   |
+  | v TQ2P5 | v TQ3   | v TQ4   | v Q8_0  | v FP32  |
+  +----+----+----+----+----+----+----+----+----+----+
+       |         |         |         |         |
+       +---------+----+----+---------+---------+
+                      v
+        tc_glc_kv_decode_splitk(desc, q_f32, pages, ...)
+          Split-K over pages, per-format dequant inline,
+          fp32 accumulate, no CPU bounce
+                      |
+                      v
+        bitwise M-invariant output: M=1 == M=4 == M=16
+                     (0 differing bits)
+
+  background, same VRAM, no host round trip:
+        tc_glc_kv_compact_page(src, dst, dst_fmt_k_rope,
+                               dst_fmt_k_nope, dst_fmt_v, ...)
+          Q8_0 -> TQ4 -> TQ3 -> TQ2P5, byte-identical to the CPU reference
+```
+
+Sizing helpers (`tc_glc_kv_decode_workspace_bytes`,
+`tc_glc_kv_vec_payload_bytes`) let the caller own all allocation.
+
+The CUDA kernels are built `--fmad=false --prec-div=true --prec-sqrt=true`
+precisely so the **bitwise M-invariance** property holds: decoding with a batch
+of 1, 4, or 16 produces output with **0 differing bits**. Verified by
+`test_glc_kv_decode` on `sm_80`, `sm_86`, `sm_90`, and `sm_120` — CPU parity
+`max_diff = 5.960e-08`, and async in-VRAM compaction byte-identical to the CPU
+reference across the whole `Q8_0 -> TQ4 -> TQ3 -> TQ2P5` chain.
+
+The adjacent generic path, `attention_decode.h`, holds the same discipline on
+Metal: `tc_attention_decode_splitk` and the pure-C
+`tc_attention_decode_splitk_ref` are **bitwise equal** on the same inputs, and
+CPU/Metal paged-decode bounds validation is unified. See
+[glc_kv_decode.md](glc_kv_decode.md) and [attention.md](attention.md).
+
+---
+
+## 7. Build-time gates
 
 | Knob | Effect |
 |---|---|
-| `xcrun --show-sdk-version >= 26.0` | compiles `tensorops_*.metal`, defines `TC_HAVE_METAL4_SDK=1`, picks `-std=metal4.0` |
-| `xcrun --show-sdk-version <  26.0` | compiles the legacy `gemm_async*.metal` (uses private `__asm` intrinsics that Xcode 17+ rejects) |
-| `-DTC_BUILD_TESTS=ON/OFF` | enable/disable correctness suite |
-| `-DTC_BUILD_BENCH=ON/OFF` | enable/disable TFLOPS / tok/s harness |
-| `-DTC_BUILD_EXAMPLES=ON/OFF` | enable/disable `hello_gemm` and `gguf_inspect` |
-| `-DTC_ENABLE_TENSOROPS=ON/OFF` | wire the M5 `mpp::tensor_ops` path into dispatch (defaults ON; takes effect only on M5 + SDK 26+) |
-| `-DTC_ENABLE_METAL=ON/OFF` | gate the Apple Metal backend (defaults ON on Apple, OFF elsewhere). OFF builds only the portable CPU backend. |
+| `xcrun --show-sdk-version >= 26.0` | compiles `tensorops_*.metal`, defines `TC_HAVE_METAL4_SDK=1`, selects `-std=metal4.0` |
+| `xcrun --show-sdk-version < 26.0` | compiles the legacy `gemm_async*.metal` (private `__asm` intrinsics that Xcode 17+ rejects) |
+| `-DTC_ENABLE_METAL=ON/OFF` | Apple Metal backend; defaults ON on Apple, OFF elsewhere. OFF builds the portable CPU backend only |
+| `-DTC_ENABLE_CUDA=ON/OFF` | direct CUDA backend; default OFF, requires the CUDA toolkit |
+| `-DTC_ENABLE_HIP=ON/OFF` | chipStar HIP backend; default OFF, requires chipStar / LLVM 19 / SPIR-V |
+| `-DTC_ENABLE_TENSOROPS=ON/OFF` | wire the Metal 4 `mpp::tensor_ops` path into dispatch; default ON, takes effect only on M5 + SDK 26+ |
+| `-DTC_BUILD_TESTS=ON/OFF` | correctness suite (default ON) |
+| `-DTC_BUILD_BENCH=ON/OFF` | TFLOPS / tok/s harnesses (default ON) |
+| `-DTC_BUILD_EXAMPLES=ON/OFF` | `hello_gemm`, `gguf_inspect` (default ON) |
 
-The build always compiles a single `tensorcore.metallib`; which `.metal`
-files are included depends only on the SDK gate, not on what chip the
-build host has.
+A Metal build always produces a single `tensorcore.metallib`; which `.metal`
+files go into it depends only on the SDK gate, never on which chip the build
+host happens to have.
 
-## Runtime gates
+---
 
-The dispatch layer reads `tc_device_info` at op time and skips paths the
-chip doesn't support. There is no install-time configuration — one binary,
-every M-series.
+## 8. Runtime gates
 
-Environment overrides:
+The dispatch layer reads `tc_device_info` and the capability masks at op time
+and skips paths the hardware doesn't support. There is no install-time
+configuration: one binary per backend set, every supported device.
 
-- `TC_METALLIB=<path>` — override `tensorcore.metallib` location.
-- `TC_USE_128_TILE=1` — opt into the 128×128 GEMM tile (regresses v0.1).
-- `TC_Q4_USE_V1=1` — use the original Q4_0 GEMV kernel for comparison.
+Environment overrides, all read via `getenv` at dispatch time with no init
+step:
 
-These are all read once at dispatch time, by `getenv`; no global init step
-is required.
+| Variable | Effect |
+|---|---|
+| `TC_METALLIB=<path>` | override the `tensorcore.metallib` location |
+| `TC_TRACE=1` | emit per-dispatch trace records (`lib/core/trace.cpp`) |
+| `TC_AUTOTUNE` | control the autotune sweep / cache |
+| `TC_USE_128_TILE=1` | opt into the 128x128 GEMM tile |
+| `TC_USE_ASYNC`, `TC_USE_ASYNC_128`, `TC_USE_ASYNC_DB` | select async-DMA GEMM variants |
+| `TC_USE_MPS_GEMM=1` | force the MPS GEMM path |
+| `TC_Q4_USE_V1=1` | use the original Q4_0 GEMV kernel for comparison |
+| `TC_USE_AVX2_GEMM`, `TC_USE_NEON_GEMM`, `TC_USE_AMX_GEMM` | opt into an in-tree CPU micro-kernel |
+| `TC_AVX2_THREADS`, `TC_AMX_THREADS` | CPU micro-kernel thread counts |
+| `TC_USE_CUDA_GEMM`, `TC_DISABLE_CUDA_GEMM`, `TC_CUDA_GEMM`, `TC_CUDA_FP16_ACCUM` | CUDA GEMM routing and accumulate precision |
+| `TC_USE_HIP_GEMM`, `TC_DISABLE_HIP_GEMM`, `TC_HIP_GEMM` | HIP GEMM routing |
+| `TC_GLOO_RING`, `TC_GLOO_NO_RING`, `TC_GLOO_RING_CONNECT_TIMEOUT_MS`, `TC_GLOO_ADVERTISE_HOST(S)`, `TC_GLOO_TRACE` | Gloo TCP topology, rendezvous, and logging |
+| `TC_DILOCO_ROUND_IDLE_TIMEOUT_SEC` | bound a stalled DiLoCo round |
+| `TC_MESH_ALLREDUCE_ALGORITHM`, `TC_MESH_DEBUG` | mesh collective algorithm and logging |
+| `TC_TRANSPORT_AUTH_TIMEOUT_MS` | transport identity handshake timeout |
+| `TC_NVME_TIER_DIR` | backing directory for `TC_TIER_L3_LOCAL_NVME` |
 
-## What this design optimizes for
+---
 
-- **Read-the-code-in-an-afternoon.** Everything is in C / ObjC++ / Metal,
-  no codegen, no templates beyond function constants. `tensorcore.h` plus
-  `lib/ops/gemm.mm` is enough to understand 80% of the library.
-- **One library, every M-series.** Family detection at runtime; SDK
-  detection at build time. Don't build different binaries.
-- **Visible dispatch.** `tc_last_backend()` tells you which path served
-  every call. No black boxes.
-- **Fallback gracefully.** Old chips, new chips, weird shapes: you get a
-  slower but correct result, not a failure.
+## 9. What this design optimizes for
 
-## What this design *doesn't* try to do
+- **Read-the-code-in-an-afternoon.** C, ObjC++, CUDA C++, and Metal. No
+  codegen, no template metaprogramming beyond function constants.
+  `tensorcore.h` plus `lib/ops/gemm.mm` is enough to understand most of the
+  library.
+- **One library per backend set, every device in it.** Family and architecture
+  detection at runtime, SDK detection at build time. Don't ship per-chip
+  binaries.
+- **Visible dispatch.** `tc_last_backend()`, `tc_cuda_last_kernel_name()`, and
+  `TC_TRACE` mean you can always name the code that ran. No black boxes.
+- **Bitwise reproducibility where it is claimed.** Paged decode is bitwise
+  M-invariant, Metal matches its C reference bit for bit, and compaction is
+  byte-identical to the CPU path — these are tested properties, not aspirations.
+- **Fall back gracefully.** Old chips, new chips, odd shapes: a slower correct
+  result, not a failure. Except where silent degradation would be worse than an
+  error, in which case you get the error.
 
-- **Graph capture / scheduling.** That's the `tc_compile` story on the v0.7
-  roadmap, not v0.1.
-- **Op fusion at the framework level.** We ship a few hand-fused kernels
-  (`tc_fused_rmsnorm_gemv`, `tc_fused_layernorm_gemv`) and call it a day
-  for v0.1-v0.3.
-- **Multi-tenant scheduling.** One process, one context. If you want N
-  processes, run N processes.
+## 10. What this design does *not* try to do
+
+- **Graph capture and scheduling.** `tc_compile` is a roadmap item, not a
+  v0.2.0 feature.
+- **Framework-level op fusion.** We ship a handful of hand-fused kernels
+  (`tc_fused_rmsnorm_gemv`, `tc_fused_layernorm_gemv`) and stop there.
+- **Multi-tenant scheduling.** One process, one context. Want N, run N.
 - **An IR.** Eshkol has one; we don't.
 
-## Where to go next
+---
 
-- Add a kernel: [CONTRIBUTING.md](../CONTRIBUTING.md) and `kernels/metal/`.
-- Trace a dispatch failure: `tc_last_backend()` + [troubleshooting.md](troubleshooting.md).
-- Understand a specific op: [gemm.md](gemm.md), [attention.md](attention.md),
+## 11. Where to go next
+
+- **Use it:** [api_overview.md](api_overview.md),
+  [api_reference.md](api_reference.md),
+  [integrating_tensorcore.md](integrating_tensorcore.md),
+  [deployment.md](deployment.md)
+- **Extend it:** [extending.md](extending.md), [kernels.md](kernels.md),
+  [CONTRIBUTING.md](../CONTRIBUTING.md), `kernels/metal/`
+- **Diagnose it:** `tc_last_backend()` + [troubleshooting.md](troubleshooting.md),
+  [observability.md](observability.md)
+- **Per-op detail:** [gemm.md](gemm.md), [attention.md](attention.md),
+  [glc_kv_decode.md](glc_kv_decode.md),
   [training_kernels.md](training_kernels.md), [conv2d.md](conv2d.md),
-  [quantized.md](quantized.md).
+  [quantized.md](quantized.md), [gguf.md](gguf.md),
+  [riemannian_and_quantum.md](riemannian_and_quantum.md)
+- **Numerics:** [numerics.md](numerics.md), [dtypes.md](dtypes.md),
+  [precision_emulation.md](precision_emulation.md),
+  [memory_model.md](memory_model.md)
+- **Scale out:** [distributed.md](distributed.md), [diloco.md](diloco.md),
+  [training_loop.md](training_loop.md), [transport_auth.md](transport_auth.md)
+- **Backends:** [family_gating.md](family_gating.md),
+  [cuda_comparison.md](cuda_comparison.md),
+  [amd_hip_first_run.md](amd_hip_first_run.md)
+- **Evidence:** [releases/0.2.0.md](releases/0.2.0.md),
+  [benchmarks.md](benchmarks.md), [cross_device_perf.md](cross_device_perf.md),
+  [hardware_evidence_contribution.md](hardware_evidence_contribution.md)
