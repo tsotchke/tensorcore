@@ -9,6 +9,7 @@
 
 #include "tensorcore/eshkol_bridge.h"
 #include "tensorcore/tensorcore.h"
+#include "tensorcore/capabilities.h"
 #include "tensorcore/poincare.h"
 #include "tensorcore/phase_attention.h"
 #include "tensorcore/riemannian_adam.h"
@@ -19,20 +20,83 @@
 #include <stddef.h>
 #include <string.h>
 
+static _Thread_local int32_t g_eshkol_last_status = 0;
+
 static int32_t bool_to_i32(bool value) {
     return value ? 1 : 0;
 }
 
 static int32_t normalize_status(tc_status_t status) {
+    g_eshkol_last_status = (int32_t)status;
     return (int32_t)status;
 }
 
+int32_t tc_eshkol_adapter_available(void) {
+    return 1;
+}
+
+int32_t tc_eshkol_adapter_status(void) {
+    return (int32_t)TC_OK;
+}
+
+int32_t tc_eshkol_last_status(void) {
+    return g_eshkol_last_status;
+}
+
+int32_t tc_eshkol_runtime_capabilities_abi_version(void) {
+    return (int32_t)TC_RUNTIME_CAPABILITIES_ABI_VERSION_CURRENT;
+}
+
+static int query_caps(void* ctx, uint32_t abi, tc_runtime_capabilities* out) {
+    memset(out, 0, sizeof(*out));
+    tc_status_t st = tc_runtime_capabilities_get((tc_context*)ctx, abi, out, sizeof(*out));
+    normalize_status(st);
+    return st == TC_OK;
+}
+
+int32_t tc_eshkol_runtime_capabilities_status(void* ctx, int32_t requested_abi_version) {
+    if (requested_abi_version <= 0) return normalize_status(TC_ERR_ABI_MISMATCH);
+    tc_runtime_capabilities caps;
+    memset(&caps, 0, sizeof(caps));
+    return normalize_status(tc_runtime_capabilities_get(
+        (tc_context*)ctx, (uint32_t)requested_abi_version, &caps, sizeof(caps)));
+}
+
+int64_t tc_eshkol_known_capability_mask(void* ctx) {
+    tc_runtime_capabilities caps;
+    if (!query_caps(ctx, TC_RUNTIME_CAPABILITIES_ABI_VERSION_CURRENT, &caps)) return 0;
+    return (int64_t)caps.known_capability_mask;
+}
+
+int64_t tc_eshkol_available_capability_mask(void* ctx) {
+    tc_runtime_capabilities caps;
+    if (!query_caps(ctx, TC_RUNTIME_CAPABILITIES_ABI_VERSION_CURRENT, &caps)) return 0;
+    return (int64_t)caps.available_capability_mask;
+}
+
+int64_t tc_eshkol_compiled_backend_mask(void* ctx) {
+    tc_runtime_capabilities caps;
+    if (!query_caps(ctx, TC_RUNTIME_CAPABILITIES_ABI_VERSION_CURRENT, &caps)) return 0;
+    return (int64_t)caps.compiled_backend_mask;
+}
+
+int64_t tc_eshkol_available_backend_mask(void* ctx) {
+    tc_runtime_capabilities caps;
+    if (!query_caps(ctx, TC_RUNTIME_CAPABILITIES_ABI_VERSION_CURRENT, &caps)) return 0;
+    return (int64_t)caps.available_backend_mask;
+}
+
+int32_t tc_eshkol_dtype_f16(void)  { return (int32_t)TC_DTYPE_F16; }
+int32_t tc_eshkol_dtype_bf16(void) { return (int32_t)TC_DTYPE_BF16; }
+int32_t tc_eshkol_dtype_f32(void)  { return (int32_t)TC_DTYPE_F32; }
+int32_t tc_eshkol_dtype_i8(void)   { return (int32_t)TC_DTYPE_I8; }
+
 static tc_dtype_t dtype_from_eshkol(int32_t dtype) {
     switch (dtype) {
-        case 0: return TC_DTYPE_F16;
-        case 1: return TC_DTYPE_BF16;
-        case 2: return TC_DTYPE_F32;
-        case 3: return TC_DTYPE_I8;
+        case TC_DTYPE_F16:  return TC_DTYPE_F16;
+        case TC_DTYPE_BF16: return TC_DTYPE_BF16;
+        case TC_DTYPE_F32:  return TC_DTYPE_F32;
+        case TC_DTYPE_I8:   return TC_DTYPE_I8;
         default: return (tc_dtype_t)-1;
     }
 }
@@ -40,6 +104,7 @@ static tc_dtype_t dtype_from_eshkol(int32_t dtype) {
 void* tc_eshkol_init(void) {
     tc_context* ctx = NULL;
     tc_status_t status = tc_init(&ctx);
+    normalize_status(status);
     if (status == TC_OK || status == TC_ERR_ALREADY_INITIALIZED) {
         return ctx;
     }
@@ -115,6 +180,11 @@ void* tc_eshkol_buffer_map(void* buf) {
         return NULL;
     }
     return out_ptr;
+}
+
+int64_t tc_eshkol_buffer_size(void* buf) {
+    if (!buf) return 0;
+    return (int64_t)tc_buffer_size((const tc_buffer*)buf);
 }
 
 int32_t tc_eshkol_gemm(void* ctx,

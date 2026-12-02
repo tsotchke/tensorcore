@@ -20,6 +20,23 @@ extern "C" {
 void*       tc_eshkol_init(void);
 int32_t     tc_eshkol_shutdown(void* ctx);
 
+/* Eshkol v1.3.6+ adapter & runtime capabilities discovery (v1 ABI). */
+int32_t     tc_eshkol_adapter_available(void);
+int32_t     tc_eshkol_adapter_status(void);
+int32_t     tc_eshkol_last_status(void);
+int32_t     tc_eshkol_runtime_capabilities_abi_version(void);
+int32_t     tc_eshkol_runtime_capabilities_status(void* ctx, int32_t requested_abi_version);
+int64_t     tc_eshkol_known_capability_mask(void* ctx);
+int64_t     tc_eshkol_available_capability_mask(void* ctx);
+int64_t     tc_eshkol_compiled_backend_mask(void* ctx);
+int64_t     tc_eshkol_available_backend_mask(void* ctx);
+
+/* Dynamic dtype enum accessors (compiled from tensorcore/dtype.h). */
+int32_t     tc_eshkol_dtype_f16(void);
+int32_t     tc_eshkol_dtype_bf16(void);
+int32_t     tc_eshkol_dtype_f32(void);
+int32_t     tc_eshkol_dtype_i8(void);
+
 /* Return the active backend device name for an Eshkol tensorcore context. */
 const char* tc_eshkol_device_name(void* ctx);
 /* Return the tensorcore device-family code for an Eshkol context. */
@@ -36,6 +53,7 @@ int32_t     tc_eshkol_device_supports_tensorops_m5(void* ctx);
 void*       tc_eshkol_buffer_alloc(void* ctx, int64_t bytes);
 int32_t     tc_eshkol_buffer_free(void* ctx, void* buf);
 void*       tc_eshkol_buffer_map(void* buf);
+int64_t     tc_eshkol_buffer_size(void* buf);
 
 int32_t     tc_eshkol_gemm(void* ctx,
                            int32_t dtype,

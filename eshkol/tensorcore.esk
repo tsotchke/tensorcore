@@ -12,13 +12,27 @@
 ;; tensorcore (init/shutdown, device info, GEMM, attention forward,
 ;; buffer lifecycle). Every other eshkol/*.esk module is callable in
 ;; tandem; this one is the foundation.
-(provide tc-init tc-shutdown tc-device-info
+(provide tc-adapter-available? tc-adapter-status
+         tc-runtime-capabilities-abi-version
+         tc-runtime-capabilities-status tc-runtime-capabilities
+         tc-last-status
+         tc-init tc-shutdown tc-device-info
          tc-device-name
-         tc-buffer-alloc tc-buffer-free tc-buffer-map
+         tc-buffer-alloc tc-buffer-free tc-buffer-map tc-buffer-size
          tc-gemm tc-gemm-fp16 tc-gemm-fp32 tc-gemm-bf16
          tc-attention-forward
          tc-last-backend tc-last-backend-name
          tc-version tc-status-string)
+
+(extern i32 __tc-adapter-available :real tc_eshkol_adapter_available)
+(extern i32 __tc-adapter-status :real tc_eshkol_adapter_status)
+(extern i32 __tc-last-status :real tc_eshkol_last_status)
+(extern i32 __tc-runtime-capabilities-abi-version :real tc_eshkol_runtime_capabilities_abi_version)
+(extern i32 __tc-runtime-capabilities-status ptr i32 :real tc_eshkol_runtime_capabilities_status)
+(extern i64 __tc-known-capability-mask ptr :real tc_eshkol_known_capability_mask)
+(extern i64 __tc-available-capability-mask ptr :real tc_eshkol_available_capability_mask)
+(extern i64 __tc-compiled-backend-mask ptr :real tc_eshkol_compiled_backend_mask)
+(extern i64 __tc-available-backend-mask ptr :real tc_eshkol_available_backend_mask)
 
 (extern ptr __tc-init :real tc_eshkol_init)
 (extern i32 __tc-shutdown ptr :real tc_eshkol_shutdown)
@@ -33,6 +47,12 @@
 (extern ptr __tc-buffer-alloc ptr i64 :real tc_eshkol_buffer_alloc)
 (extern i32 __tc-buffer-free ptr ptr :real tc_eshkol_buffer_free)
 (extern ptr __tc-buffer-map ptr :real tc_eshkol_buffer_map)
+(extern i64 __tc-buffer-size ptr :real tc_eshkol_buffer_size)
+
+(extern i32 __tc-dtype-f16 :real tc_eshkol_dtype_f16)
+(extern i32 __tc-dtype-bf16 :real tc_eshkol_dtype_bf16)
+(extern i32 __tc-dtype-f32 :real tc_eshkol_dtype_f32)
+(extern i32 __tc-dtype-i8 :real tc_eshkol_dtype_i8)
 
 (extern i32 __tc-gemm ptr i32 ptr ptr ptr i32 i32 i32 double double i32 i32 :real tc_eshkol_gemm)
 (extern i32 __tc-attention-forward ptr ptr ptr ptr ptr i32 i32 i32 i32 i32 double i32 :real tc_eshkol_attention_forward)
@@ -42,8 +62,34 @@
 (extern ptr __tc-status-string i32 :real tc_eshkol_status_string)
 
 ;;; ----------------------------------------------------------------
-;;;  Lifecycle
+;;;  Lifecycle & Runtime Capabilities (Eshkol v1.3.6+ ABI)
 ;;; ----------------------------------------------------------------
+
+(define (tc-adapter-available?)
+  (= (__tc-adapter-available) 1))
+
+(define (tc-adapter-status)
+  (__tc-adapter-status))
+
+(define (tc-last-status)
+  (__tc-last-status))
+
+(define (tc-runtime-capabilities-abi-version)
+  (__tc-runtime-capabilities-abi-version))
+
+(define (tc-runtime-capabilities-status ctx requested-abi-version)
+  (__tc-runtime-capabilities-status ctx requested-abi-version))
+
+(define (tc-runtime-capabilities ctx)
+  "Return TensorCore's authoritative v1 capability & backend masks."
+  (let ((abi (tc-runtime-capabilities-abi-version)))
+    (if (= (tc-runtime-capabilities-status ctx abi) 0)
+        (list (cons 'abi-version abi)
+              (cons 'known-capabilities (__tc-known-capability-mask ctx))
+              (cons 'available-capabilities (__tc-available-capability-mask ctx))
+              (cons 'compiled-backends (__tc-compiled-backend-mask ctx))
+              (cons 'available-backends (__tc-available-backend-mask ctx)))
+        '())))
 
 (define (tc-init)
   "Initialize the tensorcore context. Returns an opaque context handle."
@@ -83,16 +129,20 @@
   Returns a foreign pointer suitable for vector-from-pointer."
   (__tc-buffer-map buf))
 
+(define (tc-buffer-size buf)
+  "Return the allocated byte size of a tensorcore buffer."
+  (__tc-buffer-size buf))
+
 ;;; ----------------------------------------------------------------
 ;;;  GEMM — alpha*A@B + beta*C
 ;;; ----------------------------------------------------------------
 
 ;; Generic GEMM. dtype is a symbol: 'f16 'bf16 'f32 'i8
 (define (tc-dtype-code dtype)
-  (cond ((eq? dtype 'f16) 0)
-        ((eq? dtype 'bf16) 1)
-        ((eq? dtype 'f32) 2)
-        ((eq? dtype 'i8) 3)
+  (cond ((eq? dtype 'f16) (__tc-dtype-f16))
+        ((eq? dtype 'bf16) (__tc-dtype-bf16))
+        ((eq? dtype 'f32) (__tc-dtype-f32))
+        ((eq? dtype 'i8) (__tc-dtype-i8))
         (else -1)))
 
 (define (tc-gemm ctx dtype A B C M N K

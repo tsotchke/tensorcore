@@ -702,6 +702,32 @@ if _lib is not None:
     _lib.tc_checkpoint_count_resident.restype = c_uint64
     _lib.tc_checkpoint_count_discarded.argtypes = []
     _lib.tc_checkpoint_count_discarded.restype = c_uint64
+    _lib.tc_eshkol_adapter_available.argtypes = []
+    _lib.tc_eshkol_adapter_available.restype = c_int
+    _lib.tc_eshkol_adapter_status.argtypes = []
+    _lib.tc_eshkol_adapter_status.restype = c_int
+    _lib.tc_eshkol_last_status.argtypes = []
+    _lib.tc_eshkol_last_status.restype = c_int
+    _lib.tc_eshkol_runtime_capabilities_abi_version.argtypes = []
+    _lib.tc_eshkol_runtime_capabilities_abi_version.restype = c_int
+    _lib.tc_eshkol_runtime_capabilities_status.argtypes = [c_void_p, c_int]
+    _lib.tc_eshkol_runtime_capabilities_status.restype = c_int
+    _lib.tc_eshkol_known_capability_mask.argtypes = [c_void_p]
+    _lib.tc_eshkol_known_capability_mask.restype = c_int64
+    _lib.tc_eshkol_available_capability_mask.argtypes = [c_void_p]
+    _lib.tc_eshkol_available_capability_mask.restype = c_int64
+    _lib.tc_eshkol_compiled_backend_mask.argtypes = [c_void_p]
+    _lib.tc_eshkol_compiled_backend_mask.restype = c_int64
+    _lib.tc_eshkol_available_backend_mask.argtypes = [c_void_p]
+    _lib.tc_eshkol_available_backend_mask.restype = c_int64
+    _lib.tc_eshkol_dtype_f16.argtypes = []
+    _lib.tc_eshkol_dtype_f16.restype = c_int
+    _lib.tc_eshkol_dtype_bf16.argtypes = []
+    _lib.tc_eshkol_dtype_bf16.restype = c_int
+    _lib.tc_eshkol_dtype_f32.argtypes = []
+    _lib.tc_eshkol_dtype_f32.restype = c_int
+    _lib.tc_eshkol_dtype_i8.argtypes = []
+    _lib.tc_eshkol_dtype_i8.restype = c_int
     _lib.tc_eshkol_init.argtypes = []
     _lib.tc_eshkol_init.restype = c_void_p
     _lib.tc_eshkol_shutdown.argtypes = [c_void_p]
@@ -724,6 +750,8 @@ if _lib is not None:
     _lib.tc_eshkol_buffer_free.restype = c_int
     _lib.tc_eshkol_buffer_map.argtypes = [c_void_p]
     _lib.tc_eshkol_buffer_map.restype = c_void_p
+    _lib.tc_eshkol_buffer_size.argtypes = [c_void_p]
+    _lib.tc_eshkol_buffer_size.restype = c_int64
     _lib.tc_eshkol_gemm.argtypes = [
         c_void_p, c_int, c_void_p, c_void_p, c_void_p,
         c_int, c_int, c_int, c_double, c_double, c_int, c_int
