@@ -23,6 +23,7 @@
 
 ### Physical Hardware Qualification (`v0.2.0`, 0 failures)
 - **Apple M2 Ultra (`Apple8`):** 59/59 Metal Release CTest, 12/12 GPU controls, 40/40 ASan+UBSan, `release_smoke.sh` (`REQUIRE_GPU=1`), Rust 15/15+doc, SwiftPM 12/12, WASM 10/10.
+- **Apple M5 Pro (`Apple10`, Metal 4 / SDK 27.2):** 58/58 Metal 4 Release CTest (`18.36 s`), accepted `Apple10` / `mpp::tensor_ops` runtime receipt (`bf16_sg=yes`, `tensorops_m5=yes`), BF16 GEMM `11.45 TFLOPS` (`2048³`) / `11.22 TFLOPS` (`4096³`), 7B Q4_0 `81.8 tok/s` (`277.5 GB/s`); guarded FlashAttention simdgroup async DMA (`#ifdef TC_HAVE_ASYNC_COPY`) for Xcode 26+/27+ SDKs.
 - **NVIDIA CUDA:** A100-SXM4-40GB (`sm_80`, 45/45), RTX 3090 (`sm_86`, 45/45), H100 80GB HBM3 (`sm_90`, 45/45), RTX PRO 6000 Blackwell (`sm_120`, 45/45).
 - **Native Windows 11 (`x86_64`):** 41/41 Windows Release CTest.
 

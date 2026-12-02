@@ -25,6 +25,29 @@ and the numbers reproduce inside ±5%.
 | 2048³ | F32 | 7.61 ms | 2.26 | simdgroup_matrix |
 | **4096³** | **F32** | **55.89 ms** | **2.46** | simdgroup_matrix |
 
+## Apple M5 Pro (`Apple10`, Metal 4 `mpp::tensor_ops`)
+
+The measurements below were collected on a bare-metal **Apple M5 Pro (24 GB unified memory, 18,186 MB recommended working set, macOS 27.0, Xcode 27.2, Metal Toolchain 27B47)** with `[tensorcore] family=Apple10 bf16_sg=yes i8_sg=no tensorops_m5=yes` on the same release binary that passed `58/58` Metal 4 CTest targets in `18.36 s`.
+
+### GEMM on Apple M5 Pro (`tensorops_m5`)
+
+| Shape | dtype | Time | TFLOPS | Backend |
+|---|---|---:|---:|---|
+| 1024³ | F16 | 1.35 ms | 1.59 | tensorops_m5 |
+| 2048³ | F16 | 2.75 ms | 6.25 | tensorops_m5 |
+| **4096³** | **F16** | **12.29 ms** | **11.19** | **tensorops_m5** |
+| 1024³ | BF16 | 0.31 ms | 7.02 | tensorops_m5 |
+| **2048³** | **BF16** | **1.50 ms** | **11.45** | **tensorops_m5** |
+| **4096³** | **BF16** | **12.25 ms** | **11.22** | **tensorops_m5** |
+| 1024³ | F32 | 0.51 ms | 4.24 | tensorops_m5 |
+| 2048³ | F32 | 3.09 ms | 5.56 | tensorops_m5 |
+| **4096³** | **F32** | **24.45 ms** | **5.62** | **tensorops_m5** |
+
+### FlashAttention-2 and 7B Q4_0 decode on Apple M5 Pro
+
+- **FlashAttention-2 forward (`F16`, `D=64`, causal):** `1 × 16 × 4096 × 64` completed in `8.34 ms` (`8.24 TFLOPS`), and `1 × 32 × 4096 × 64` completed in `16.47 ms` (`8.35 TFLOPS`).
+- **7B Q4_0 decode (`32` layers, `3.39 GB` weights, pure GEMV):** `81.8 tok/s` (`12.23 ms/tok`), sustaining **`277.5 GB/s`** of weight bandwidth across 20 tokens × 5 repeats.
+
 ## Portable CPU backend
 
 The portable CPU backend delegates fp32 and fp16 GEMM to CBLAS when

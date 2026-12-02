@@ -11,6 +11,7 @@ Each row below records a physical-hardware test run on the `v0.2.0` release tree
 | Surface | Hardware Verified | Qualification Receipt |
 |---|---|---|
 | **Apple Metal (`Apple8`)** | Apple M2 Ultra (76-core GPU) | **59/59** Metal Release CTest, **12/12** GPU numerical controls, PyTorch-MPS 3-step parity (`loss rel_rms = 2.66e-5`), clean-HEAD `release_smoke.sh` (`REQUIRE_GPU=1`, 304/304 exports, 0 privacy findings) |
+| **Apple Metal 4 (`Apple10`)** | Apple M5 Pro (24 GB, macOS 27.0, SDK 27.2) | **58/58** Metal 4 Release CTest (`18.36 s`), accepted `Apple10` / `mpp::tensor_ops` runtime receipt (`bf16_sg=yes`, `tensorops_m5=yes`, `test_tensorops_runtime` PASS), BF16 GEMM **11.45 TFLOPS** (`2048³`) / **11.22 TFLOPS** (`4096³`), 7B Q4_0 **81.8 tok/s (`277.5 GB/s`)** |
 | **NVIDIA CUDA (`sm_80`)** | NVIDIA A100-SXM4-40GB (CUDA 12.9) | **45/45** CUDA Release CTest, `test_glc_kv_decode` bitwise M-invariant (`0` differing bits, CPU parity `max_diff = 5.960e-08`, async in-VRAM compaction byte-identical) |
 | **NVIDIA CUDA (`sm_86`)** | NVIDIA GeForce RTX 3090 (CUDA 12.4) | **45/45** CUDA Release CTest, `test_glc_kv_decode` bitwise M-invariant (`0` differing bits, `max_diff = 5.960e-08`, zero CPU bounce) |
 | **NVIDIA CUDA (`sm_90`)** | NVIDIA H100 80GB HBM3 (CUDA 12.9) | **45/45** CUDA Release CTest, `test_glc_kv_decode` bitwise M-invariant (`0` differing bits, `max_diff = 5.960e-08`) |
@@ -19,7 +20,7 @@ Each row below records a physical-hardware test run on the `v0.2.0` release tree
 | **Portable CPU & Sanitizers** | macOS arm64 / Linux x86_64 | Portable CPU CTest + **40/40** ASan+UBSan CTest (0 sanitizer diagnostics) |
 | **Distributed DiLoCo v2** | Multi-rank fork & TCP transports | Legacy 32-byte v1 + sized 36-byte v2 ABI (`tc_diloco_init_ex`), packed FP8 E4M3 (`4.0×` against dense FP32) & SignSGD (`31.0×`) wire transport, elastic dropout-tolerant quorum, Euclidean & Lorentz outer Adam |
 | **Language Bindings** | macOS / Linux / Windows / Browser | Python ctypes + PyTorch autograd (`bmm`/`addmm`/`baddbmm`), Rust `tensorcore-rs 0.2.0` (**15/15 + doc**), SwiftPM (**12/12**), WebAssembly (**10/10**), CMake & `pkg-config` |
-| **Pending External Hardware** | Physical M5 / AMD ROCm | Physical Apple M5 (`Apple10` Metal 4 TensorOps, SDK 26.0+) and physical AMD ROCm/HIP (`scripts/ci_amd_smoke.sh`) remain unqualified until run on dedicated hardware |
+| **Pending External Hardware** | Physical AMD ROCm | Physical AMD ROCm/HIP (`scripts/ci_amd_smoke.sh`) remains unqualified until run on dedicated hardware |
 
 See **[docs/releases/0.2.0.md](docs/releases/0.2.0.md)** for the full release notes and **[CHANGELOG.md](CHANGELOG.md)** for version history.
 
