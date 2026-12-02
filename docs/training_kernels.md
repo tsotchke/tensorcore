@@ -1,10 +1,10 @@
 # Training kernels
 
-`include/tensorcore/training.h` is the transformer training kit: RMSnorm,
-LayerNorm, RoPE, SwiGLU, softmax, AdamW, and the fused-norm-GEMV inference
-primitive. Every op has an fp16 IO / fp32 accumulator contract, every op
-that needs a gradient has a `_backward`, and every op has at least two
-backends.
+`include/tensorcore/training.h` declares the transformer training
+operations, comprising RMSnorm, LayerNorm, RoPE, SwiGLU, softmax, AdamW,
+and the fused-norm-GEMV inference primitive. Every op holds to an fp16 IO
+and fp32 accumulator contract, every op that requires a gradient has a
+`_backward` counterpart, and every op has at least two backends.
 
 | Backend | Source | Selected when |
 |---|---|---|
@@ -12,30 +12,28 @@ backends.
 | CUDA (managed memory) | `lib/cuda/training.cu` | `TC_ENABLE_CUDA=ON`, CUDA initialized, **all** operands CUDA-managed |
 | Portable CPU | `lib/ops/training_cpu.cpp` | everything else, including host-only buffers on a CUDA build |
 
-Dispatch is per call and never silent about which path ran: query
-`tc_last_backend_name()` after any op (that is exactly what the parity
-harness in [§ Verified PyTorch-MPS parity](#verified-pytorch-mps-parity)
-asserts on).
+Dispatch is resolved per call, and the backend that ran is reported by
+`tc_last_backend_name()`, which the parity harness in
+[§ Verified PyTorch-MPS parity](#verified-pytorch-mps-parity) asserts on.
 
-This page describes shapes, the kernel designs as they stand in v0.2.0,
-the numerical conventions, and how to plug the kit into a training step.
-For the loop around it — gradient accumulation, loss scaling,
-checkpointing — see [training_loop.md](training_loop.md). For
-Riemannian/manifold optimizers (Lorentz, Stiefel, Poincaré) that replace
-AdamW on geometric parameters, see
+For the loop around these kernels, covering gradient accumulation, loss
+scaling, and checkpointing, see [training_loop.md](training_loop.md). For
+Riemannian and manifold optimizers (Lorentz, Stiefel, Poincaré) that
+replace AdamW on geometric parameters, see
 [riemannian_and_quantum.md](riemannian_and_quantum.md).
 
-## What changed in v0.2.0
+## Implementation changes in v0.2.0
 
 The kernel ABI is unchanged; the implementations underneath it were
 rewritten for memory coalescing and vector width:
 
-- **Fused norm+GEMV went 64-column coalesced.** The v0.1 kernel assigned
+- **Fused norm+GEMV dispatch geometry.** The v0.1 kernel assigned
   one output column per threadgroup, which made every `W` load a strided
   single-`half` fetch and recomputed the row statistic once per column.
   v0.2.0 dispatches 256 threads as 4 K-slices × 64 contiguous columns, so
-  `W[k * N + n0 + col]` is fully coalesced across adjacent lanes and the
-  row statistic is computed once per 64 columns — 64× less reduction work.
+  `W[k * N + n0 + col]` is coalesced across adjacent lanes and the
+  row statistic is computed once per 64 columns, which is a factor of 64
+  fewer row reductions than v0.1 at the same `N`.
   See [§ Fused Norm + GEMV](#fused-norm-gemv).
 - **half4 vectorized norms.** `tc_rmsnorm_forward`, `tc_rmsnorm_backward`
   and `tc_layernorm_forward` take a `half4` path when `D % 4 == 0`,
@@ -44,13 +42,13 @@ rewritten for memory coalescing and vector width:
 - **Hardware `exp2` in SwiGLU.** `tc_swiglu_forward/backward` evaluate the
   sigmoid as `1 / (1 + exp2(g * -log2(e)))`, hitting the hardware
   exponential unit instead of the library `exp`.
-- **Verified end-to-end against PyTorch-MPS** over a 3-step
-  mixed-precision transformer block
+- **End-to-end comparison against PyTorch-MPS** over a 3-step
+  mixed-precision transformer block on Apple M2 Ultra
   ([§ Verified PyTorch-MPS parity](#verified-pytorch-mps-parity)).
 
 Full release context: [releases/0.2.0.md](releases/0.2.0.md).
 
-## RMSnorm — Llama-style
+## RMSnorm (Llama-style)
 
 ```c
 tc_status_t tc_rmsnorm_forward (ctx, X, gamma, Y, rstd_out, N, D, eps);
@@ -65,7 +63,7 @@ tc_status_t tc_rmsnorm_backward(ctx, X, gamma, dY, rstd, dX, dgamma, N, D);
 | `rstd_out` | `[N]` | fp32 (saved for backward) |
 | `dY` | `[N, D]` | fp16 |
 | `dX` | `[N, D]` | fp16 |
-| `dgamma` | `[D]` | **fp32** (accumulator dtype — feeds directly into `tc_adamw_step` with `grad_dtype=TC_DTYPE_F32`) |
+| `dgamma` | `[D]` | **fp32** (accumulator dtype, consumed directly by `tc_adamw_step` with `grad_dtype=TC_DTYPE_F32`) |
 
 Math:
 
@@ -74,21 +72,21 @@ rms(x) = sqrt(mean(x^2) + eps)
 y      = (x / rms) * gamma
 ```
 
-Compared with LayerNorm, RMSnorm drops the mean-subtraction and the bias.
-This is the normalization used by Llama, Mistral, Qwen, and basically
-every modern open LLM since 2023.
+RMSnorm omits the mean subtraction and the bias that LayerNorm applies.
+It is the normalization used by the Llama, Mistral, and Qwen model
+families.
 
 **Kernel design (Metal).** One threadgroup per row of `X`. Pass 1 computes
-`mean(x²)` with a two-level reduction — `simd_sum` inside each simdgroup,
-then a threadgroup-memory combine over simdgroup partials, then a
-broadcast back to all threads (`tg_sum_broadcast`). `rstd = rsqrt(mean +
+`mean(x²)` with a two-level reduction, applying `simd_sum` inside each
+simdgroup, then a threadgroup-memory combine over simdgroup partials, then
+a broadcast back to all threads (`tg_sum_broadcast`). `rstd = rsqrt(mean +
 eps)` is written once by thread 0. Pass 2 applies `y[i] = x[i] * rstd *
 gamma[i]` in fp32 and casts to fp16 on write.
 
 When `D % 4 == 0` both passes run over `half4` views of `X`, `gamma` and
-`Y`: the reduction becomes `dot(xv, xv)` on a `float4`, and the epilogue
-is a single `half4` store per 4 elements. The scalar path is retained
-verbatim for ragged `D`, so no shape is rejected.
+`Y`, so that the reduction becomes `dot(xv, xv)` on a `float4` and the
+epilogue is a single `half4` store per 4 elements. The scalar path is
+retained verbatim for ragged `D`, so no shape is rejected.
 
 **Backward.** The gradient of `y = x * rstd * gamma` with respect to `x`
 needs one row-wise dot product:
@@ -99,19 +97,19 @@ dX  = dY * gamma * rstd - x * dot * rstd³ / D
 ```
 
 This is the same two-level reduction followed by a vectorized
-(`half4`-when-aligned) epilogue. `dgamma` is *not* produced by this
-kernel — accumulating it would need a cross-row atomic. It is produced by
-a separate column-parallel kernel, `tc_rmsnorm_reduce_dgamma`, with one
-thread per hidden unit:
+(`half4`-when-aligned) epilogue. `dgamma` is not produced by this
+kernel, because accumulating it would require a cross-row atomic. It is
+produced by a separate column-parallel kernel,
+`tc_rmsnorm_reduce_dgamma`, with one thread per hidden unit:
 
 ```
 dgamma[d] = sum_n dY[n, d] * X[n, d] * rstd[n]
 ```
 
-`tc_rmsnorm_backward` sequences both for you; the split is an
-implementation detail of the Metal backend, not an API change.
+`tc_rmsnorm_backward` sequences both kernels, so the split remains an
+implementation detail of the Metal backend and the ABI is unchanged.
 
-## LayerNorm — standard
+## LayerNorm (standard)
 
 ```c
 tc_status_t tc_layernorm_forward (ctx, X, gamma, beta, Y, mean_out, rstd_out,
@@ -143,8 +141,8 @@ from producing a NaN `rstd` on a near-constant row.
 
 The forward pass takes the `half4` path when `D % 4 == 0` (loading `X`,
 `gamma`, `beta` and storing `Y` four at a time). The backward is scalar
-and `D`-generic: it reloads `X` in the epilogue rather than staging
-`x̂` in threadgroup memory, which keeps its threadgroup footprint at the
+and `D`-generic, reloading `X` in the epilogue instead of staging
+`x̂` in threadgroup memory, which holds its threadgroup footprint at the
 32-float reduction scratch regardless of `D`.
 
 Backward math, with `g = dY * gamma` and `x̂ = (x - mean) * rstd`:
@@ -156,7 +154,7 @@ dX = (g - mean(g) - x̂ * mean(g * x̂)) * rstd
 `dgamma`/`dbeta` for LayerNorm follow the same column-reduction shape as
 RMSnorm's `dgamma`; if you need them, reduce `dY * x̂` and `dY` over `N`.
 
-## RoPE — Rotary Position Embedding
+## RoPE (rotary position embedding)
 
 ```c
 tc_status_t tc_rope_forward(ctx, X, cos_t, sin_t, batch, heads, seq, head_dim);
@@ -185,10 +183,11 @@ dx0 =  dy0 * cos + dy1 * sin
 dx1 = -dy0 * sin + dy1 * cos
 ```
 
-This matches Llama / Mistral's RoPE convention (half-rotation grouping,
-not the interleaved variant some PyTorch implementations use). Because the
-rotation is orthogonal, forward-then-backward on the same buffer is the
-identity up to fp16 rounding — a cheap self-test.
+This follows the Llama and Mistral RoPE convention, which groups the
+rotation by halves rather than interleaving adjacent elements as some
+PyTorch implementations do. Because the rotation is orthogonal, applying
+forward and then backward on the same buffer returns the identity up to
+fp16 rounding, which provides a self-test.
 
 The Metal kernel is dispatched on a 3-D grid: `x = D/2` pairs,
 `y = seq × heads` packed, `z = batch`, one thread per rotated pair, fully
@@ -239,9 +238,10 @@ dgate  = dout * up * d_silu
 dup    = dout * silu(gate)
 ```
 
-Pointwise; one thread per element. Used in the MLP of every modern LLM
-(`o = down(silu(gate(x)) * up(x))`). The corresponding GEMMs are
-`tc_gemm` calls ([gemm.md](gemm.md)); SwiGLU is the elementwise glue.
+Pointwise, with one thread per element. SwiGLU occupies the elementwise
+stage of the MLP in Llama-style models
+(`o = down(silu(gate(x)) * up(x))`), where the surrounding projections
+are `tc_gemm` calls ([gemm.md](gemm.md)).
 
 **v0.2.0 hardware `exp2`.** Both kernels evaluate the sigmoid as
 
@@ -250,13 +250,13 @@ sigma(z) = 1 / (1 + exp2(z * -1.4426950408889634))     /* -log2(e) */
 ```
 
 Metal's `exp2` maps to the GPU's native exponential instruction, whereas
-`exp` costs an extra multiply plus a less direct library expansion. The
-rewrite also made the backward share a single `s` between `silu_g` and
-`d_silu` instead of recomputing the exponential twice. Accuracy is
-unaffected: the multiply by `-log2(e)` is exact-to-fp32 and the result is
-rounded to fp16 on store either way.
+`exp` costs an extra multiply and a less direct library expansion. The
+backward kernel now shares a single `s` between `silu_g` and `d_silu`
+instead of recomputing the exponential twice. Accuracy is unchanged,
+because the multiply by `-log2(e)` is exact in fp32 and the result is
+rounded to fp16 on store under either formulation.
 
-## Softmax — standalone, row-wise
+## Standalone row-wise softmax
 
 ```c
 tc_status_t tc_softmax_forward (ctx, X, Y, N, D);
@@ -267,11 +267,11 @@ tc_status_t tc_softmax_backward(ctx, Y, dY, dX, N, D);
 |---|---|---|
 | `X`, `Y`, `dY`, `dX` | `[N, D]` | fp16 |
 
-Numerically stable row-wise softmax: per-row max subtraction, exp, sum,
-divide, with the max and the sum each computed by a two-level
-simdgroup→threadgroup reduction (`tg_max_broadcast`, `tg_sum_broadcast`)
-in fp32. The reciprocal is guarded (`1 / (s + 1e-30)`) so an all `-inf`
-row yields zeros rather than NaNs.
+The kernel computes a numerically stable row-wise softmax by per-row max
+subtraction, exponentiation, summation, and division, with the max and the
+sum each computed in fp32 by a two-level simdgroup→threadgroup reduction
+(`tg_max_broadcast`, `tg_sum_broadcast`). The reciprocal is guarded
+(`1 / (s + 1e-30)`) so an all `-inf` row yields zeros rather than NaNs.
 
 Backward is the softmax Jacobian-vector product, which needs only one dot
 product per row:
@@ -281,15 +281,15 @@ dot = sum_j dY[j] * Y[j]
 dX  = Y * (dY - dot)
 ```
 
-Note that backward consumes the *forward output* `Y`, not `X` — keep `Y`
-alive across the step.
+The backward pass consumes the forward output `Y` rather than `X`, so `Y`
+must stay alive across the step.
 
-Used outside attention: final logits, mixture-of-experts routing,
-classifier heads. The attention kernel has its own softmax inlined (the
-FlashAttention online-softmax scheme, see [attention.md](attention.md));
-this standalone variant is for everything else.
+Outside attention, this entry point serves final logits,
+mixture-of-experts routing, and classifier heads. The attention kernel
+inlines its own softmax under the FlashAttention online-softmax scheme
+(see [attention.md](attention.md)).
 
-## AdamW — fused step
+## AdamW (fused step)
 
 ```c
 tc_status_t tc_adamw_step(ctx,
@@ -316,25 +316,26 @@ v̂  = v / bc2     (bc2 = 1 - β2^t passed by host)
 θ  = θ - lr * (m̂ / (√v̂ + eps) + wd * θ)
 ```
 
-Three notes:
+**Precision contract.** The standard mixed-precision recipe retains an
+fp32 copy of the parameters while the forward and backward passes produce
+fp16 gradients that the optimizer reads. `grad_dtype` selects between two
+specializations (`tc_adamw_step_f32`, `tc_adamw_step_f16grad`) that differ
+only in the gradient load, and the moments and the update are fp32 in
+both.
 
-- **fp32 master weights, fp16 grads.** This is the standard
-  mixed-precision training recipe; you keep the fp32 copy of the
-  parameters, and the forward/backward produce fp16 grads which the
-  optimizer reads. `grad_dtype` selects between two specializations
-  (`tc_adamw_step_f32`, `tc_adamw_step_f16grad`) that differ only in the
-  gradient load — the moments and the update are fp32 in both.
-- **Decoupled weight decay.** `wd * θ` is added to the preconditioned
-  step, not to the gradient, so decay does not enter `m`/`v`. That is
-  AdamW proper, not Adam-with-L2.
-- **Bias corrections passed by host.** The kernel doesn't know what step
-  it is. Compute `bc1 = 1 - powf(beta1, t)`, `bc2 = 1 - powf(beta2, t)`
-  on the host and pass them in. This is one `powf` saved per element per
-  step.
+**Decoupled weight decay.** `wd * θ` is added to the preconditioned step
+and not to the gradient, so decay does not enter `m` or `v`. This is the
+AdamW formulation, in which the decay term is decoupled from the
+gradient.
 
-One thread per element; pointwise. For parameters that live on a manifold
-rather than in `R^n`, use the Riemannian optimizers instead — same
-mixed-precision contract, manifold-correct retraction:
+**Bias corrections passed by host.** The kernel does not track the step
+index. Compute `bc1 = 1 - powf(beta1, t)` and `bc2 = 1 - powf(beta2, t)`
+on the host and pass them in, which removes one `powf` evaluation per
+element per step.
+
+Pointwise, with one thread per element. For parameters that lie on a
+manifold, the Riemannian optimizers apply the same mixed-precision
+contract with a manifold-correct retraction. See
 [riemannian_and_quantum.md § CUDA Lorentz Riemannian
 Adam](riemannian_and_quantum.md#cuda-lorentz-riemannian-adam-v020).
 
@@ -353,7 +354,7 @@ tc_status_t tc_fused_layernorm_gemv(ctx, X, gamma, beta, W, Y, M, N, K, eps);
 | `W` | `[K, N]` | fp16 | projection weight, row-major over `K` |
 | `Y` | `[M, N]` | fp16 | `Y = Norm(X, γ[, β]) @ W` |
 
-### Why fuse
+### Memory traffic in the decode path
 
 The hot path inside an LLM decode step is:
 
@@ -364,20 +365,19 @@ k      = x_norm @ Wk
 v      = x_norm @ Wv
 ```
 
-That `x_norm` write/read round trip is pure memory traffic — the
-normalized vector is consumed three times immediately after being
-produced. The fused kernels compute `rstd` inline, apply the
+That `x_norm` write and read round trip contributes only memory traffic,
+because the normalized vector is consumed three times immediately after
+being produced. The fused kernels compute `rstd` inline, apply the
 normalization in-register during the matmul accumulation, and skip the
 write-back entirely. The LayerNorm variant also computes the row mean and
 applies `beta[k]`.
 
 ### v0.2.0: 64-column coalesced tiled dispatch
 
-v0.1 assigned **one output column per threadgroup**. That had two costs
-on Apple Silicon: each lane fetched `W[k * N + n]` with stride `N`
-(so a 64-byte cacheline served one useful `half`), and the row statistic
-over all `K` was recomputed independently for every one of the `N`
-columns.
+v0.1 assigned **one output column per threadgroup**. On Apple Silicon each
+lane then fetched `W[k * N + n]` with stride `N`, so a 64-byte cacheline
+served one useful `half`, and the row statistic over all `K` was
+recomputed independently for each of the `N` columns.
 
 v0.2.0 uses a fixed 256-thread threadgroup decomposed as
 **4 K-slices × 64 contiguous output columns**:
@@ -396,26 +396,28 @@ gn      = n0 + col   /* global output column, n0 = tgid.x * 64 */
 Grid: `tgid.x` over `ceil(N / 64)` column blocks, `tgid.y` over the `M`
 rows of `X`.
 
-**Pass 1 — vectorized statistics, once per 64 columns.** All 256 threads
-cooperate on a `half4` strided sweep of the row, accumulating
-`dot(xv, xv)` in fp32, with a scalar tail loop for `K % 4 != 0`. The
-threadgroup total comes from `tg_sum256`: `simd_sum` per simdgroup into
-an 8-float scratch, one `simd_sum` over those 8 partials, broadcast via
-`scratch[0]` with barriers on both sides so the scratch can be reused by
-the second reduction. Then `rstd = rsqrt(total / K + eps)`. Amortizing
-this over 64 columns is where the 64× reduction-work saving comes from,
-and the `half4` loads cut the device traffic of the sweep itself by 4×.
+**Pass 1, row statistics.** All 256 threads cooperate on a `half4` strided
+sweep of the row, accumulating `dot(xv, xv)` in fp32, with a scalar tail
+loop for `K % 4 != 0`. The threadgroup total comes from `tg_sum256`, which
+applies `simd_sum` per simdgroup into an 8-float scratch, then one
+`simd_sum` over those 8 partials, broadcast via `scratch[0]` with barriers
+on both sides so the scratch can be reused by the second reduction. Then
+`rstd = rsqrt(total / K + eps)`. Amortizing this statistic over 64 columns
+is the source of the factor-of-64 reduction in row-reduction work, and the
+`half4` loads reduce the number of device loads in the sweep itself by a
+factor of four.
 
-**Pass 2 — threadgroup-staged `x_norm`, coalesced `W`.** `K` is walked in
-tiles of 256. Each iteration, lane `tid` stages one normalized element
-into threadgroup memory:
+**Pass 2, threadgroup-staged `x_norm` with coalesced `W` reads.** `K` is
+walked in tiles of 256. Each iteration, lane `tid` stages one normalized
+element into threadgroup memory:
 
 ```
 sXnorm[tid] = x_row[k0 + tid] * rstd * gamma[k0 + tid]
 ```
 
-— one `half` load per element per *tile*, not per column, so `x` and
-`gamma` are read once for all 64 columns. After a barrier, each lane
+This performs one `half` load per element per tile instead of one per
+column, so `x` and `gamma` are read once for all 64 columns. After a
+barrier, each lane
 accumulates its own output column over its K-slice:
 
 ```
@@ -424,31 +426,31 @@ for (kk = k_slice; kk < tile_k; kk += 4)
 ```
 
 Within one `kk`, the 64 lanes of a column group read
-`W[(k0+kk) * N + n0 .. n0+63]` — 64 adjacent `half`s, i.e. 128 contiguous
-bytes, **100% coalesced**. That is the whole point of the layout.
+`W[(k0+kk) * N + n0 .. n0+63]`, which is 64 adjacent `half`s, or 128
+contiguous bytes, in a fully coalesced access.
 
 **Epilogue.** The 4 K-slice partials per column are combined through a
-1 KB `col_partials[4][64]` threadgroup buffer; the `k_slice == 0` lane
+1 KB `col_partials[4][64]` threadgroup buffer, and the `k_slice == 0` lane
 sums the four and performs the single fp16 store to `Y[m * N + gn]`.
-Total threadgroup footprint: 8 floats of reduction scratch + 1 KB of
-`x_norm` staging + 1 KB of partials — small enough to keep occupancy
-high.
+The threadgroup footprint is 8 floats of reduction scratch, 1 KB of
+`x_norm` staging, and 1 KB of partials, for roughly 2.0 KB per
+threadgroup.
 
-**LayerNorm variant.** Identical structure, two differences: pass 1
-accumulates `sum(x)` alongside `sum(x²)` (two `tg_sum256` calls, hence
-the barrier discipline in that helper) and derives
-`mean`, `var = max(sum_sq/K - mean², 0)`, `rstd = rsqrt(var + eps)`;
-and the staged value becomes
-`(x[k] - mean) * rstd * gamma[k] + beta[k]`.
+**LayerNorm variant.** The structure is identical, with two differences.
+Pass 1 accumulates `sum(x)` alongside `sum(x²)` (two `tg_sum256` calls,
+which is the reason for the barrier discipline in that helper) and derives
+`mean`, `var = max(sum_sq/K - mean², 0)`, and `rstd = rsqrt(var + eps)`.
+The staged value becomes `(x[k] - mean) * rstd * gamma[k] + beta[k]`.
 
 ### Caveats
 
-- **Tuned for `M ≤ 4`.** For training (`M ≥ 32`), use the separate
-  norm-forward + `tc_gemm` path — the per-row statistic recompute and the
-  GEMV-shaped `W` traversal both lose to a tiled GEMM at larger `M`.
-- **No saved statistics.** The fused kernels don't expose `rstd_out` or
-  `mean_out`. If you need them for backward, use the separate path. The
-  fused path is inference-only by design.
+- **Tuned for `M ≤ 4`.** For training shapes (`M ≥ 32`), use the separate
+  norm-forward and `tc_gemm` path, because the per-row statistic recompute
+  and the GEMV-shaped `W` traversal are both slower than a tiled GEMM at
+  larger `M`.
+- **No saved statistics.** The fused kernels do not expose `rstd_out` or
+  `mean_out`, so a backward pass that needs them requires the separate
+  path. The fused path supports inference only.
 - **Bounds.** `N` need not be a multiple of 64 and `K` need not be a
   multiple of 4 or 256; the kernels mask columns (`col_ok`) and clamp
   tiles (`tile_k = min(256, K - k0)`). Ragged shapes are correct but give
@@ -456,12 +458,13 @@ and the staged value becomes
 
 Validated by `tests/test_fused_norm_gemv.c` against the separate
 `tc_rmsnorm_forward + tc_gemm` and `tc_layernorm_forward + tc_gemm`
-paths at rms_scaled ≤ 5e-3.
+paths, with a scaled RMS difference of at most 5e-3 on the fp16 output.
 
-## CUDA backend — `lib/cuda/training.cu`
+## CUDA backend (`lib/cuda/training.cu`)
 
 On builds configured with `TC_ENABLE_CUDA=ON`, the same entry points
-route to CUDA kernels once `tc_init` has brought CUDA up. Covered ops:
+route to CUDA kernels once `tc_init` has initialized CUDA. The following
+ops are covered:
 
 | Entry point | CUDA kernel |
 |---|---|
@@ -479,22 +482,23 @@ Design notes:
   `all_managed2..6` helpers for multi-operand ops). If *any* operand is a
   host-only allocation, the call falls through to the portable CPU path in
   `lib/ops/training_cpu.cpp` rather than faulting. Mixed-residency calls
-  are therefore correct but slow — allocate through the tensorcore buffer
-  API so the whole set lands in managed memory.
+  are therefore correct but run on the CPU, so allocate through the
+  tensorcore buffer API to keep the whole operand set in managed memory.
 - **Row reductions mirror the Metal shape.** `block_reduce_sum_f32` and
   `block_reduce_max_f32` do a `__shfl_xor_sync` butterfly within each
   warp, combine warp partials through a 32-float `__shared__` array, then
-  broadcast from thread 0 — the direct analogue of `tg_sum_broadcast` /
-  `tg_max_broadcast`. One block per row, `blockDim.x` threads striding
+  broadcast from thread 0, which is the direct analogue of
+  `tg_sum_broadcast` and `tg_max_broadcast`.
+  One block per row, `blockDim.x` threads striding
   `D`; fp32 accumulators throughout, `__float2half_rn` on store.
 - **Pointwise ops are flat.** SwiGLU, AdamW and RoPE use a 1-D grid over
   the element (or pair) count, so there is no shape constraint beyond the
   ABI's.
 - **Synchronized on exit.** The wrappers call `cudaDeviceSynchronize`
   before returning so a host read of the managed buffer immediately after
-  the call sees the writes. That makes the ops easy to interleave with CPU
-  code at the cost of a per-call sync — batch work inside one op where you
-  can.
+  the call sees the writes. This allows the ops to interleave with CPU
+  code at the cost of one synchronization per call, so batch work inside a
+  single op where possible.
 - **Last-kernel introspection.** Each wrapper records a name
   (`cuda_rmsnorm_forward`, `cuda_adamw_step_fp16`, …) retrievable for
   dispatch assertions in tests and parity harnesses.
@@ -502,66 +506,67 @@ Design notes:
 To force the CPU fallback for debugging or bisecting a numerical
 difference, set any of `TC_DISABLE_CUDA_GEMM=1`, `TC_CUDA_GEMM=0`, or
 `TC_USE_CUDA_GEMM=0`. See [development_setup.md](development_setup.md) for the CUDA build and
-[deployment.md](deployment.md) for the dispatch/fallback story.
+[deployment.md](deployment.md) for dispatch and fallback behavior.
 
 ## Verified PyTorch-MPS parity
 
-`scripts/check_mps_training_parity.py` is the v0.2.0 evidence producer for
-the training kit. It is not a kernel unit test — it trains a whole
-transformer block twice, once through tensorcore and once through
-PyTorch-MPS autograd, and compares the trajectories.
+`scripts/check_mps_training_parity.py` trains a complete transformer block
+twice, once through tensorcore and once through PyTorch-MPS autograd, and
+compares the two trajectories.
 
-What it builds, per step: RMSnorm → causal QKVO attention → residual →
-RMSnorm → two-linear FFN → residual, with **every** matrix trainable
-(`q`, `k`, `v`, `o`, `w1`, `w2`). Shapes are deliberately small and whole
-rather than large and partial: `seq = 6`, `model_dim = 64`, `ffn_dim =
-128`, fp16 parameters with an fp32 reference update, seed `1729`,
-`lr = 0.03`, `STEPS = 3`. The two trajectories are independent — the
-native side updates its own fp16 parameters, so divergence compounds
-across steps instead of being reset from Torch each step.
+Each step builds RMSnorm → causal QKVO attention → residual → RMSnorm →
+two-linear FFN → residual, with all six matrices trainable
+(`q`, `k`, `v`, `o`, `w1`, `w2`). The configuration is `seq = 6`,
+`model_dim = 64`, `ffn_dim = 128`, fp16 parameters with an fp32 reference
+update, seed `1729`, `lr = 0.03`, and `STEPS = 3`. The two trajectories are
+independent, because the native side updates its own fp16 parameters, so
+divergence compounds across the three steps instead of being reset from
+Torch at each step.
 
-The harness is strict in three ways worth copying into your own
-validation:
+The harness enforces the following conditions.
 
-1. **CPU dispatch is refused, not tolerated.** After every op it reads
+1. **Dispatch backend assertion.** After every op the harness reads
    `tc.last_backend_name()` and raises unless the backend is `mps` or
-   `simdgroup_matrix`. A silent fallback cannot be mistaken for a pass.
-2. **It identifies what it measured.** The emitted record
+   `simdgroup_matrix`, so a fallback to the CPU path cannot be recorded as
+   a pass.
+2. **Provenance of the emitted record.** The record
    (`schema: tensorcore.mps_training_parity.v2`) carries the resolved
    library path, its SHA-256, `tc.version()`, the Torch version, the
    platform string, the full `backend_ops` dispatch log, and a SHA-256 of
    every parameter after every step.
-3. **It fails loudly when a precondition is missing.** No PyTorch, no MPS
-   device, or no tensorcore import produces `status: refused` with a
-   reason on stderr and exit code 2 — never a false `passed`.
+3. **Behavior on a missing precondition.** An absent PyTorch
+   installation, an absent MPS device, or a failed tensorcore import
+   produces `status: refused` with a reason on stderr and exit code 2,
+   and never `status: passed`.
 
 Checks run at each step: loss, every gradient, and the post-update
 parameter trajectory, each as `relative_rms = rms(a - b) / max(rms(b),
 1e-5)` against `rtol = 0.05` with an `atol = 1e-4` escape for
 near-zero tensors.
 
-**Result (Apple M2 Ultra, macOS arm64, v0.2.0): passed, 3/3 steps, loss
+**Result (Apple M2 Ultra, macOS arm64, v0.2.0): passed, 3 of 3 steps, loss
 `relative_rms = 2.66e-5`.** Gradients and parameter trajectories passed
-at every step. At fp16 storage with fp32 accumulation, `2.66e-5` is
-roughly fp16 epsilon territory — the kernels agree with PyTorch to about
-the precision the dtype allows, after three compounding steps.
+at every step. With fp16 storage and fp32 accumulation, a relative RMS of
+2.66e-5 is below fp16 machine epsilon, approximately 9.8e-4, so the
+kernels agree with PyTorch-MPS to within the resolution of the storage
+dtype after three compounding steps.
 
-Run it yourself:
+Invocation:
 
 ```sh
 python3 scripts/check_mps_training_parity.py --output parity.json
 ```
 
-Narrower, faster coverage lives in CTest:
-`tests/test_training_kernels.c` (per-op forward/backward),
-`tests/test_fused_norm_gemv.c` (fusion vs. separate path), and
-`tests/test_e2e_training.c` (loss actually decreases). All three are part
-of the 59/59 Metal Release suite and the 45/45 CUDA Release suite reported
-in [releases/0.2.0.md](releases/0.2.0.md).
+Narrower coverage runs under CTest in `tests/test_training_kernels.c`
+(per-op forward and backward), `tests/test_fused_norm_gemv.c` (fused
+against separate path), and `tests/test_e2e_training.c` (decreasing
+loss). All three are part of the Metal Release suite, 59 of 59 tests
+passing, and the CUDA Release suite, 45 of 45 tests passing, reported in
+[releases/0.2.0.md](releases/0.2.0.md).
 
 ## A typical training step
 
-Putting it together, one forward step of a Llama-style transformer block:
+One forward step of a Llama-style transformer block:
 
 ```c
 /* RMSnorm */
@@ -607,28 +612,28 @@ forward into backward: `rstd_attn`, `rstd_mlp` (and `mean_*` for
 LayerNorm), `LSE`, the softmax output `Y`, and the SwiGLU inputs `GATE`
 and `UP`.
 
-At inference, the first three lines collapse into one call — see
+At inference, the first three lines collapse into one call, described in
 [§ Fused Norm + GEMV](#fused-norm-gemv).
 
 `tests/test_transformer_block.c` and `tests/test_e2e_training.c` build
-exactly this pattern at small sizes; they're worth reading as a reference
-for shape and buffer lifecycle.
+this pattern at small sizes and record the expected shapes and buffer
+lifetimes.
 
 ## Related pages
 
-- [training_loop.md](training_loop.md) — the loop around these kernels:
-  accumulation, loss scaling, checkpointing.
-- [gemm.md](gemm.md) — the FP16 GEMM these ops are sequenced with
+- [training_loop.md](training_loop.md), the loop around these kernels,
+  covering accumulation, loss scaling, and checkpointing.
+- [gemm.md](gemm.md), the FP16 GEMM these ops are sequenced with
   (21.22 TFLOPS at 4096³ on M2 Ultra in v0.2.0).
-- [attention.md](attention.md) — FlashAttention-2 forward/backward.
-- [riemannian_and_quantum.md](riemannian_and_quantum.md) — Riemannian Adam
-  (Lorentz, Stiefel, Poincaré) as a drop-in for `tc_adamw_step` on
+- [attention.md](attention.md), FlashAttention-2 forward and backward.
+- [riemannian_and_quantum.md](riemannian_and_quantum.md), Riemannian Adam
+  (Lorentz, Stiefel, Poincaré) as a replacement for `tc_adamw_step` on
   manifold parameters.
-- [development_setup.md](development_setup.md) — CUDA build configuration.
-- [deployment.md](deployment.md) — backend dispatch and fallback behaviour.
-- [api_reference.md](api_reference.md) — exact signatures and status
+- [development_setup.md](development_setup.md), CUDA build configuration.
+- [deployment.md](deployment.md), backend dispatch and fallback behavior.
+- [api_reference.md](api_reference.md), exact signatures and status
   codes.
-- [releases/0.2.0.md](releases/0.2.0.md) — measurements and qualification
+- [releases/0.2.0.md](releases/0.2.0.md), measurements and qualification
   scope.
 
 ## Roadmap beyond v0.2.0
