@@ -101,14 +101,16 @@ TileChoice kernel_for(const tc_gemm_desc* d, tc_family_t fam, tc_context* ctx, t
                     d->M >= 1024 && d->N >= 1024 && d->K >= 256) {
                     return { @"tc_gemm_f16_f32_async_128", 128, 128, 512 };
                 }
-                /* Double-buffered variant (pipelined memory + compute)
-                 * ships in the metallib but is currently slower than the
-                 * single-buffer async (16.69 vs 19.37 TFLOPS at 4096³):
-                 * 2× threadgroup memory hits occupancy more than the
-                 * pipeline gain. Kept off by default; opt-in via
-                 * TC_USE_ASYNC_DB=1 to A/B against future kernel variants. */
+                /* 8 KB BK=16 double-buffered async kernel overlaps DMA with
+                 * compute at 4 TG/core occupancy: beats single-buffer async
+                 * AND Apple MPS on large shapes (21.22 vs 20.01 TFLOPS at 4096^3).
+                 * Auto-selected for >=3072x3072; override via TC_USE_ASYNC_DB=0|1. */
                 const char* db = getenv("TC_USE_ASYNC_DB");
-                if (db && db[0] == '1' && d->K >= 64) {
+                const bool want_db =
+                    (db && db[0] == '1') ||
+                    ((!db || db[0] != '0') &&
+                     d->M >= 3072 && d->N >= 3072 && d->K >= 256);
+                if (want_db && d->K >= 64) {
                     id<MTLFunction> db_probe = [ctx->library newFunctionWithName:@"tc_gemm_f16_f32_async_db"];
                     if (db_probe) {
                         return { @"tc_gemm_f16_f32_async_db", 64, 64, 128 };
