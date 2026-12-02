@@ -720,6 +720,8 @@ extern "C" tc_status_t tc_riemannian_adam_step_stiefel_reference(
         }
 
         std::vector<double> U((size_t)N * D, 0.0);
+        std::vector<float> M_next((size_t)N * D, 0.0f);
+        std::vector<float> V_next((size_t)N * D, 0.0f);
         double frob_u2 = 0.0;
         for (int i = 0; i < N; ++i) {
             for (int k = 0; k < D; ++k) {
@@ -731,8 +733,8 @@ extern "C" tc_status_t tc_riemannian_adam_step_stiefel_reference(
                 const double gt = (double)G[idx] - corr;
                 const double m_new = beta1 * (double)M[idx] + (1.0 - beta1) * gt;
                 const double v_new = beta2 * (double)V[idx] + (1.0 - beta2) * gt * gt;
-                M[idx] = (float)m_new;
-                V[idx] = (float)v_new;
+                M_next[idx] = (float)m_new;
+                V_next[idx] = (float)v_new;
                 const double upd = (m_new / bc1) / (std::sqrt(v_new / bc2) + eps) + wd * (double)W[idx];
                 const double u_ik = (double)W[idx] - lr * upd;
                 U[idx] = u_ik;
@@ -740,24 +742,42 @@ extern "C" tc_status_t tc_riemannian_adam_step_stiefel_reference(
             }
         }
 
-        /* 2. Polar retraction onto St(N, D) via scaled Newton-Schulz iteration:
-         *    U <- 0.5 * (3 I - U U^T) * U  (converges quadratically to U U^T = I_N) */
-        const double scale = std::sqrt(frob_u2 / (double)N);
-        if (scale > 1.0) {
-            const double inv_s = 1.0 / scale;
+        /* 2. Polar retraction onto St(N, D) via Frobenius-scaled Newton-Schulz
+         *    iteration: U <- 0.5 * (3 I - U U^T) * U. Scaling by ||U||_F >= ||U||_2
+         *    guarantees all singular values lie in (0, 1] < sqrt(3). If the matrix
+         *    is ill-conditioned, fall back to reorthogonalized modified Gram-Schmidt;
+         *    reject zero, non-finite, or rank-deficient inputs without mutating state. */
+        if (!std::isfinite(frob_u2) || frob_u2 <= 1e-24) {
+            return TC_ERR_INVALID_ARG;
+        }
+        std::vector<double> U_orig = U;
+        const double frob_u = std::sqrt(frob_u2);
+        if (frob_u > 1.0) {
+            const double inv_s = 1.0 / frob_u;
             for (double& x : U) x *= inv_s;
         }
         std::vector<double> Gmat((size_t)N * N, 0.0);
         std::vector<double> Unext((size_t)N * D, 0.0);
-        for (int iter = 0; iter < 6; ++iter) {
+        bool ns_converged = false;
+        for (int iter = 0; iter < 16; ++iter) {
+            double max_err = 0.0;
+            bool gram_finite = true;
             for (int i = 0; i < N; ++i) {
                 for (int j = i; j < N; ++j) {
                     double acc = 0.0;
                     for (int k = 0; k < D; ++k) acc += U[(size_t)i * D + k] * U[(size_t)j * D + k];
+                    if (!std::isfinite(acc)) gram_finite = false;
+                    const double err = std::fabs(acc - (i == j ? 1.0 : 0.0));
+                    if (err > max_err) max_err = err;
                     const double v_ij = (i == j ? 1.5 : 0.0) - 0.5 * acc;
                     Gmat[(size_t)i * N + j] = v_ij;
                     Gmat[(size_t)j * N + i] = v_ij;
                 }
+            }
+            if (!gram_finite) break;
+            if (max_err < 1e-12) {
+                ns_converged = true;
+                break;
             }
             for (int i = 0; i < N; ++i) {
                 for (int k = 0; k < D; ++k) {
@@ -768,9 +788,60 @@ extern "C" tc_status_t tc_riemannian_adam_step_stiefel_reference(
             }
             U.swap(Unext);
         }
+        if (!ns_converged) {
+            /* Check final Newton-Schulz residual before falling back to MGS QR. */
+            double final_err = 0.0;
+            bool gram_finite = true;
+            for (int i = 0; i < N; ++i) {
+                for (int j = i; j < N; ++j) {
+                    double acc = 0.0;
+                    for (int k = 0; k < D; ++k) acc += U[(size_t)i * D + k] * U[(size_t)j * D + k];
+                    if (!std::isfinite(acc)) gram_finite = false;
+                    const double err = std::fabs(acc - (i == j ? 1.0 : 0.0));
+                    if (err > final_err) final_err = err;
+                }
+            }
+            if (gram_finite && final_err < 1e-6) {
+                ns_converged = true;
+            }
+        }
+        if (!ns_converged) {
+            /* Twice-reorthogonalized modified Gram-Schmidt fallback for ill-conditioned
+             * full-rank inputs; rejects rank-deficient matrices cleanly. */
+            U = U_orig;
+            for (int i = 0; i < N; ++i) {
+                for (int pass = 0; pass < 2; ++pass) {
+                    for (int j = 0; j < i; ++j) {
+                        double dot = 0.0;
+                        for (int k = 0; k < D; ++k) {
+                            dot += U[(size_t)i * D + k] * U[(size_t)j * D + k];
+                        }
+                        for (int k = 0; k < D; ++k) {
+                            U[(size_t)i * D + k] -= dot * U[(size_t)j * D + k];
+                        }
+                    }
+                }
+                double row_n2 = 0.0;
+                for (int k = 0; k < D; ++k) {
+                    const double x = U[(size_t)i * D + k];
+                    row_n2 += x * x;
+                }
+                if (!std::isfinite(row_n2) || row_n2 <= 1e-24) {
+                    return TC_ERR_INVALID_ARG;
+                }
+                const double inv_rn = 1.0 / std::sqrt(row_n2);
+                for (int k = 0; k < D; ++k) {
+                    U[(size_t)i * D + k] *= inv_rn;
+                }
+            }
+        }
 
-        /* 3. Commit retracted W and project momentum M into T_{W_new} St(N, D) */
-        for (size_t idx = 0; idx < (size_t)N * D; ++idx) W[idx] = (float)U[idx];
+        /* 3. Commit retracted W, V, and project momentum M into T_{W_new} St(N, D) */
+        for (size_t idx = 0; idx < (size_t)N * D; ++idx) {
+            W[idx] = (float)U[idx];
+            M[idx] = M_next[idx];
+            V[idx] = V_next[idx];
+        }
         for (int i = 0; i < N; ++i) {
             for (int j = i; j < N; ++j) {
                 double mwt = 0.0, wmt = 0.0;

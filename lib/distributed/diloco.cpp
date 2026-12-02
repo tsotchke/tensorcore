@@ -69,6 +69,10 @@ extern "C" TC_DILOCO_INTERNAL_SYMBOL GlooState* tc_dist_get_gloo_state(tc_dist_c
 extern "C" TC_DILOCO_INTERNAL_SYMBOL int tc_gloo_sparse_allreduce(GlooState* s, int world_size, int rank,
                                                                     const void* payload_in, size_t payload_in_bytes,
                                                                     float* dense_out, size_t n_total);
+extern "C" TC_DILOCO_INTERNAL_SYMBOL int tc_gloo_packed_allreduce(GlooState* s, int world_size, int rank,
+                                                                    int codec,
+                                                                    const void* payload_in, size_t payload_in_bytes,
+                                                                    float* dense_out, size_t n_total);
 
 /* Elastic star reduction rooted at the anchor, used only when
  * tolerate_dropouts is set. Returns 0 for a delivered weighted sum, 1 when
@@ -1622,6 +1626,10 @@ tc_status_t compute_outer_round(
                 gloo_state &&
                 (cfg.compress == TC_DILOCO_COMPRESS_TOPK_1PCT ||
                  cfg.compress == TC_DILOCO_COMPRESS_TOPK_01PCT);
+            const bool packed_path =
+                gloo_state &&
+                (cfg.compress == TC_DILOCO_COMPRESS_FP8 ||
+                 cfg.compress == TC_DILOCO_COMPRESS_SIGNSGD);
 
             if (sparse_path) {
                 const float keep = (cfg.compress == TC_DILOCO_COMPRESS_TOPK_1PCT)
@@ -1643,6 +1651,31 @@ tc_status_t compute_outer_round(
                 if (rc != 0) return TC_ERR_INTERNAL;
 
                 /* AVG: divide by world_size. */
+                const float inv = 1.0f / (float)world;
+                for (size_t i = 0; i < p.num_elements; ++i) {
+                    delta[i] = merged[i] * inv;
+                }
+                total_bytes_sent += written;
+            } else if (packed_path) {
+                /* Packed wire path over GLOO: FP8 E4M3 (4x smaller) or SignSGD (~32x smaller). */
+                const bool is_sign = (cfg.compress == TC_DILOCO_COMPRESS_SIGNSGD);
+                const int codec = is_sign ? 3 : 2;
+                const size_t pack_cap = is_sign
+                    ? tc_diloco_signsgd_packed_size(p.num_elements)
+                    : tc_diloco_fp8_packed_size(p.num_elements);
+                std::vector<uint8_t> payload(pack_cap);
+                size_t written = 0;
+                const tc_status_t ps = is_sign
+                    ? tc_diloco_signsgd_pack(delta.data(), p.num_elements, payload.data(), pack_cap, &written)
+                    : tc_diloco_fp8_pack(delta.data(), p.num_elements, payload.data(), pack_cap, &written);
+                if (ps != TC_OK || written == 0) return TC_ERR_INTERNAL;
+
+                std::vector<float> merged(p.num_elements, 0.0f);
+                const int rc = tc_gloo_packed_allreduce(
+                    gloo_state, world, rank, codec,
+                    payload.data(), written, merged.data(), p.num_elements);
+                if (rc != 0) return TC_ERR_INTERNAL;
+
                 const float inv = 1.0f / (float)world;
                 for (size_t i = 0; i < p.num_elements; ++i) {
                     delta[i] = merged[i] * inv;
@@ -1792,7 +1825,9 @@ tc_status_t compute_outer_round_elastic(
             std::vector<uint8_t> packed;
             const void* payload = delta.data();
             size_t payload_bytes = p.num_elements * sizeof(float);
+            int wire_codec = 0;
             if (sparse) {
+                wire_codec = 1;
                 const size_t capacity =
                     tc_diloco_sparse_packed_size(p.num_elements, keep);
                 packed.resize(capacity);
@@ -1801,13 +1836,28 @@ tc_status_t compute_outer_round_elastic(
                 if (written == 0) return TC_ERR_INTERNAL;
                 payload = packed.data();
                 payload_bytes = written;
+            } else if (cfg.compress == TC_DILOCO_COMPRESS_FP8 ||
+                       cfg.compress == TC_DILOCO_COMPRESS_SIGNSGD) {
+                const bool is_sign = (cfg.compress == TC_DILOCO_COMPRESS_SIGNSGD);
+                wire_codec = is_sign ? 3 : 2;
+                const size_t capacity = is_sign
+                    ? tc_diloco_signsgd_packed_size(p.num_elements)
+                    : tc_diloco_fp8_packed_size(p.num_elements);
+                packed.resize(capacity);
+                size_t written = 0;
+                const tc_status_t ps = is_sign
+                    ? tc_diloco_signsgd_pack(delta.data(), p.num_elements, packed.data(), capacity, &written)
+                    : tc_diloco_fp8_pack(delta.data(), p.num_elements, packed.data(), capacity, &written);
+                if (ps != TC_OK || written == 0) return TC_ERR_INTERNAL;
+                payload = packed.data();
+                payload_bytes = written;
             }
 
             std::vector<float> merged(p.num_elements, 0.0f);
             uint64_t step_weight_total = 0;
             const int rc = tc_gloo_diloco_elastic_step(
                 gloo, world, rank, round_id, (uint32_t)index, weight,
-                sparse ? 1 : 0, payload, payload_bytes,
+                wire_codec, payload, payload_bytes,
                 merged.data(), p.num_elements, quorum,
                 &mask, &epoch, &step_weight_total);
             bytes_sent += payload_bytes;

@@ -184,6 +184,70 @@ static int run_rank(int rank, const char* url) {
                rank, bytes_sent, dense_bytes, dense_bytes / bytes_sent);
     }
 
+    /* Verify packed FP8 E4M3 (4x) and SignSGD (~32x) multi-rank wire paths on GLOO. */
+    const tc_diloco_compress_t packed_modes[2] = {
+        TC_DILOCO_COMPRESS_FP8,
+        TC_DILOCO_COMPRESS_SIGNSGD
+    };
+    for (int pm = 0; pm < 2 && rc == 0; ++pm) {
+        tc_diloco_config pcfg;
+        memset(&pcfg, 0, sizeof(pcfg));
+        pcfg.inner_steps = 1;
+        pcfg.outer_lr = 1.0f;
+        pcfg.outer_optimizer = TC_DILOCO_OUTER_SGD;
+        pcfg.compress = packed_modes[pm];
+
+        tc_diloco_ctx* pd = NULL;
+        tc_buffer* pbuf = NULL;
+        float* pw = NULL;
+        if (tc_diloco_init(dist, &pcfg, &pd) != TC_OK ||
+            tc_buffer_alloc(ctx, N_ELEMS * sizeof(float), &pbuf) != TC_OK ||
+            tc_buffer_map(pbuf, (void**)&pw) != TC_OK) {
+            rc |= fail("packed init/alloc", rank);
+        } else {
+            for (int i = 0; i < N_ELEMS; ++i) pw[i] = 1.0f;
+            if (tc_diloco_add_parameter(pd, "packed_p", pbuf, N_ELEMS, TC_DTYPE_F32) != TC_OK) {
+                rc |= fail("packed add_parameter", rank);
+            } else {
+                const float delta_val = (rank == 0) ? 0.4f : 0.8f;
+                for (int i = 0; i < N_ELEMS; ++i) {
+                    pw[i] = 1.0f + ((i & 1) ? delta_val : -delta_val);
+                }
+                bool pend = false;
+                if (tc_diloco_step(pd, &pend) != TC_OK || !pend ||
+                    tc_diloco_apply_outer(pd) != TC_OK) {
+                    rc |= fail("packed outer step", rank);
+                } else {
+                    const size_t want_bytes = (packed_modes[pm] == TC_DILOCO_COMPRESS_FP8)
+                        ? tc_diloco_fp8_packed_size(N_ELEMS)
+                        : tc_diloco_signsgd_packed_size(N_ELEMS);
+                    const double sent = tc_diloco_last_outer_bytes_sent(pd);
+                    if ((size_t)sent != want_bytes) {
+                        fprintf(stderr, "[rank %d] mode=%d sent=%.0f want=%zu\n",
+                                rank, (int)packed_modes[pm], sent, want_bytes);
+                        rc |= fail("packed wire byte count", rank);
+                    }
+                    /* Average delta is +/- 0.6 -> expected weights ~ 0.4 (even) / 1.6 (odd). */
+                    for (int i = 0; i < N_ELEMS; ++i) {
+                        const float want = (i & 1) ? 1.6f : 0.4f;
+                        if (fabsf(pw[i] - want) > 0.1f) {
+                            fprintf(stderr, "[rank %d] mode=%d idx=%d want=%.3f got=%.3f\n",
+                                    rank, (int)packed_modes[pm], i, want, pw[i]);
+                            rc |= fail("packed post-outer weights", rank);
+                            break;
+                        }
+                    }
+                    printf("[rank %d] mode=%s bandwidth: %.0f bytes (vs %.0f dense, %.1fx less)\n",
+                           rank,
+                           packed_modes[pm] == TC_DILOCO_COMPRESS_FP8 ? "fp8" : "signsgd",
+                           sent, dense_bytes, dense_bytes / sent);
+                }
+            }
+        }
+        if (pd) tc_diloco_finalize(pd);
+        if (pbuf) tc_buffer_free(ctx, pbuf);
+    }
+
 done:
     if (d) tc_diloco_finalize(d);
     if (theta) tc_buffer_free(ctx, theta);

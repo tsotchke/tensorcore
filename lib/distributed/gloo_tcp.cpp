@@ -1659,12 +1659,14 @@ bool elastic_write_all(tc_socket_t fd, const void* data, size_t bytes) {
 #endif
 }
 
-/* Turn a submitted payload into a dense fp32 vector. Sparse payloads carry
- * the same (n_total, n_kept, [idx, fp16, pad]) layout the sparse all-reduce
- * uses; dense payloads are the fp32 delta itself. */
-bool elastic_decode(const uint8_t* payload, size_t bytes, bool sparse,
+/* Turn a submitted payload into a dense fp32 vector.
+ *   codec == 0 : dense fp32 delta (4 * n_total bytes)
+ *   codec == 1 : sparse Top-K (n_total, n_kept, [idx, fp16, pad])
+ *   codec == 2 : packed FP8 E4M3 (fp32 scale + 1 byte/elem = 4x wire reduction)
+ *   codec == 3 : packed SignSGD (fp32 scale + 1 bit/elem = ~32x wire reduction) */
+bool elastic_decode(const uint8_t* payload, size_t bytes, int codec,
                     float* out, size_t n_total) {
-    if (!sparse) {
+    if (codec == 0) {
         size_t dense_bytes = 0;
         if (!checked_f32_bytes(n_total, &dense_bytes) || bytes != dense_bytes) {
             return false;
@@ -1672,6 +1674,13 @@ bool elastic_decode(const uint8_t* payload, size_t bytes, bool sparse,
         std::memcpy(out, payload, dense_bytes);
         return true;
     }
+    if (codec == 2) {
+        return tc_diloco_fp8_unpack(payload, bytes, out, n_total) == TC_OK;
+    }
+    if (codec == 3) {
+        return tc_diloco_signsgd_unpack(payload, bytes, out, n_total) == TC_OK;
+    }
+    if (codec != 1) return false;
     std::memset(out, 0, n_total * sizeof(float));
     if (bytes < 8) return false;
     uint32_t declared_total = 0;
@@ -1758,7 +1767,7 @@ extern "C" TC_GLOO_HIDDEN int tc_gloo_diloco_elastic_step(
 
     std::vector<float> own(n_total, 0.0f);
     if (!elastic_decode((const uint8_t*)payload_in, payload_bytes,
-                        sparse != 0, own.data(), n_total)) {
+                        sparse, own.data(), n_total)) {
         return -1;
     }
 
@@ -1775,7 +1784,10 @@ extern "C" TC_GLOO_HIDDEN int tc_gloo_diloco_elastic_step(
      * that announces more than that is not describing this round, and its
      * length must not become an allocation. */
     const size_t max_payload_bytes =
-        sparse ? (8u + 8u * n_total) : dense_bytes;
+        (sparse == 1) ? (8u + 8u * n_total)
+      : (sparse == 2) ? (sizeof(float) + n_total)
+      : (sparse == 3) ? (sizeof(float) + (n_total + 7u) / 8u)
+      : dense_bytes;
 
     const int idle_timeout_ms = elastic_idle_timeout_ms();
     for (int r = 1; r < world_size; ++r) {
@@ -1857,7 +1869,7 @@ extern "C" TC_GLOO_HIDDEN int tc_gloo_diloco_elastic_step(
         if ((surviving_mask & (UINT64_C(1) << r)) == 0) continue;
         const std::vector<uint8_t>& payload = arrived_payload[(size_t)r];
         decoded.assign(n_total, 0.0f);
-        if (!elastic_decode(payload.data(), payload.size(), sparse != 0,
+        if (!elastic_decode(payload.data(), payload.size(), sparse,
                             decoded.data(), n_total)) {
             /* The bytes arrived but do not decode. Averaging an
              * unintelligible delta into the weights is worse than losing
@@ -1906,6 +1918,51 @@ extern "C" TC_GLOO_HIDDEN int tc_gloo_diloco_elastic_step(
     return 0;
 }
 
+extern "C" TC_GLOO_HIDDEN int tc_gloo_packed_allreduce(GlooState* s, int world_size, int rank,
+                                                       int codec,
+                                                       const void* payload_in,
+                                                       size_t payload_in_bytes,
+                                                       float* dense_out, size_t n_total) {
+    if (world_size <= 1) return 0;
+    if (!s || !payload_in || !dense_out || n_total > 0xffffffffu) return -1;
+    if (codec != 2 && codec != 3) return -1;
+    size_t dense_bytes = 0;
+    if (!checked_f32_bytes(n_total, &dense_bytes)) return -1;
+    const size_t max_payload =
+        (codec == 2) ? (sizeof(float) + n_total)
+                     : (sizeof(float) + (n_total + 7u) / 8u);
+    if (payload_in_bytes > max_payload) return -1;
+
+    if (rank == 0) {
+        if (!elastic_decode((const uint8_t*)payload_in, payload_in_bytes, codec,
+                            dense_out, n_total)) {
+            return -1;
+        }
+        std::vector<float> decoded(n_total, 0.0f);
+        for (int r = 1; r < world_size; ++r) {
+            uint32_t peer_bytes = 0;
+            if (!read_all(s->peer_conns[r], &peer_bytes, 4)) return -1;
+            if (peer_bytes == 0 || peer_bytes > max_payload) return -1;
+            std::vector<uint8_t> peer(peer_bytes);
+            if (!read_all(s->peer_conns[r], peer.data(), peer_bytes)) return -1;
+            if (!elastic_decode(peer.data(), peer_bytes, codec, decoded.data(), n_total)) {
+                return -1;
+            }
+            for (size_t i = 0; i < n_total; ++i) dense_out[i] += decoded[i];
+        }
+        for (int r = 1; r < world_size; ++r) {
+            if (!write_all(s->peer_conns[r], dense_out, dense_bytes)) return -1;
+        }
+    } else {
+        if (payload_in_bytes > 0xffffffffu) return -1;
+        uint32_t payload_bytes = (uint32_t)payload_in_bytes;
+        if (!write_all(s->peer_conns[0], &payload_bytes, 4)) return -1;
+        if (!write_all(s->peer_conns[0], payload_in, payload_in_bytes)) return -1;
+        if (!read_all(s->peer_conns[0], dense_out, dense_bytes)) return -1;
+    }
+    return 0;
+}
+
 #else  /* !TC_GLOO_AVAILABLE */
 
 struct GlooState {};
@@ -1925,6 +1982,7 @@ extern "C" TC_GLOO_HIDDEN int  tc_gloo_broadcast_f32(GlooState*, int, int, int, 
 extern "C" TC_GLOO_HIDDEN int  tc_gloo_broadcast_any_root(GlooState*, int, int, int, void*, size_t) { return -1; }
 extern "C" TC_GLOO_HIDDEN int  tc_gloo_allgather(GlooState*, int, int, void*, size_t) { return -1; }
 extern "C" TC_GLOO_HIDDEN int  tc_gloo_sparse_allreduce(GlooState*, int, int, const void*, size_t, float*, size_t) { return -1; }
+extern "C" TC_GLOO_HIDDEN int  tc_gloo_packed_allreduce(GlooState*, int, int, int, const void*, size_t, float*, size_t) { return -1; }
 extern "C" TC_GLOO_HIDDEN int  tc_gloo_diloco_elastic_step(
     GlooState*, int, int, uint64_t, uint32_t, uint64_t, int, const void*,
     size_t, float*, size_t, uint32_t, uint64_t*, uint64_t*, uint64_t*) { return -1; }

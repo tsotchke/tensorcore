@@ -127,6 +127,47 @@ static void test_stiefel_adam(tc_context* ctx) {
     }
     check(sqrt(ortho_frob) < 1e-5, "stiefel ||W W^T - I||_F < 1e-5 after 40 steps");
 
+    /* Degenerate input 1: zero W and zero G must be rejected cleanly without mutating M/V */
+    memset(W, 0, bytes); memset(G, 0, bytes);
+    memset(M, 0, bytes); memset(V, 0, bytes);
+    M[0] = 0.25f; V[0] = 0.5f;
+    check(tc_riemannian_adam_step_stiefel(
+              ctx, p, g, m, v, N, D, 0.03f, 0.9f, 0.999f, 1e-8f, 0.0f, 0.1f, 0.001f)
+              == TC_ERR_INVALID_ARG,
+          "stiefel rejects zero matrix");
+    check(M[0] == 0.25f && V[0] == 0.5f, "stiefel zero-reject preserves M and V");
+
+    /* Degenerate input 2: rank-deficient W (duplicate rows) with zero G must be rejected */
+    memset(W, 0, bytes); memset(G, 0, bytes);
+    memset(M, 0, bytes); memset(V, 0, bytes);
+    for (int i = 0; i < N; ++i) W[i * D + 0] = 1.0f; /* rank 1 < N=4 */
+    check(tc_riemannian_adam_step_stiefel(
+              ctx, p, g, m, v, N, D, 0.03f, 0.9f, 0.999f, 1e-8f, 0.0f, 0.1f, 0.001f)
+              == TC_ERR_INVALID_ARG,
+          "stiefel rejects rank-deficient matrix");
+
+    /* Ill-conditioned full-rank input (condition number 1e4): must still retract accurately */
+    memset(W, 0, bytes); memset(G, 0, bytes);
+    memset(M, 0, bytes); memset(V, 0, bytes);
+    W[0 * D + 0] = 100.0f;
+    W[1 * D + 1] = 1.0f;
+    W[2 * D + 2] = 0.1f;
+    W[3 * D + 3] = 0.01f;
+    check(tc_riemannian_adam_step_stiefel(
+              ctx, p, g, m, v, N, D, 0.01f, 0.9f, 0.999f, 1e-8f, 0.0f, 0.1f, 0.001f)
+              == TC_OK,
+          "stiefel retracts ill-conditioned full-rank matrix");
+    ortho_frob = 0.0;
+    for (int i = 0; i < N; ++i) {
+        for (int j = 0; j < N; ++j) {
+            double dot = 0.0;
+            for (int k = 0; k < D; ++k) dot += (double)W[i * D + k] * (double)W[j * D + k];
+            double diff = dot - (i == j ? 1.0 : 0.0);
+            ortho_frob += diff * diff;
+        }
+    }
+    check(sqrt(ortho_frob) < 1e-5, "stiefel ill-conditioned ||W W^T - I||_F < 1e-5");
+
     tc_buffer_free(ctx, p); tc_buffer_free(ctx, g);
     tc_buffer_free(ctx, m); tc_buffer_free(ctx, v);
 }

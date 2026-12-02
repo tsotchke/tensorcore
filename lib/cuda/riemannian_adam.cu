@@ -647,7 +647,9 @@ __global__ void riemannian_adam_lorentz_kernel(
     const double sc = sqrt(c);
     const double x_t = sqrt(x2 + 1.0 / c);
     const double u_norm2 = g2 + c * xg * xg;
-    const double v_new = beta2 * (double)vr[0] + (1.0 - beta2) * u_norm2;
+    const double v_old = (double)vr[0];
+    __syncthreads();
+    const double v_new = beta2 * v_old + (1.0 - beta2) * u_norm2;
     if (threadIdx.x == 0) vr[0] = (float)v_new;
     const double step_scale = -lr / ((sqrt(v_new / bc2) + eps) * bc1);
 
