@@ -99,7 +99,7 @@ KernelChoice kernel_name_for(const tc_attention_desc* d, tc_status_t* err) {
     *err = TC_OK;
     if (d->io_dtype == TC_DTYPE_F16 && d->accum_dtype == TC_DTYPE_F32) {
         if (d->head_dim == 64)  return { @"tc_flash_attention_f16_d64",  32, 128 };
-        if (d->head_dim == 128) return { @"tc_flash_attention_f16_d128", 16, 128 };
+        if (d->head_dim == 128) return { @"tc_flash_attention_f16_d128", 32, 256 };
     }
     *err = TC_ERR_UNSUPPORTED_DTYPE;
     return { nil, 0, 0 };
