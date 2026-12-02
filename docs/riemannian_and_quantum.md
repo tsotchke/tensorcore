@@ -1,6 +1,6 @@
 # Riemannian Geometry, Lie Groups & Quantum Primitives
 
-In addition to dense/quantized tensor algebra, `tensorcore` ships a self-contained C11 library of **Riemannian manifolds, Lie groups, geometric optimizers, and quantum-information primitives** — compiled and tested identically across macOS (Metal/CPU), Linux (CUDA/CPU), Windows 11, Rust (`tensorcore-rs`), SwiftPM, and WebAssembly.
+Alongside dense and quantized tensor algebra, `tensorcore` provides a self-contained C11 library of **Riemannian manifolds, Lie groups, geometric optimizers, and quantum-information primitives**, compiled and tested identically across macOS (Metal/CPU), Linux (CUDA/CPU), Windows 11, Rust (`tensorcore-rs`), SwiftPM, and WebAssembly.
 
 ## Header Overview
 
@@ -31,9 +31,9 @@ In addition to dense/quantized tensor algebra, `tensorcore` ships a self-contain
 
 ## CUDA Lorentz Riemannian Adam (`v0.2.0`)
 
-`lib/cuda/riemannian_adam.cu` implements fused CUDA kernels for Euclidean, Poincaré, Sphere, and Lorentz Riemannian Adam. In `v0.2.0`, `riemannian_adam_lorentz_kernel` fixes multi-warp synchronization for head dimensions $D > 32$ (caching `v_old = vr[0]` before `__syncthreads()`), verified at **`0.000e+00` max error** against the CPU reference on physical NVIDIA A100, RTX 3090, H100, and RTX PRO 6000 GPUs.
+`lib/cuda/riemannian_adam.cu` implements fused CUDA kernels for Euclidean, Poincaré, Sphere, and Lorentz Riemannian Adam. In `v0.2.0`, `riemannian_adam_lorentz_kernel` fixes multi-warp synchronization for head dimensions $D > 32$ (caching `v_old = vr[0]` before `__syncthreads()`), with a maximum elementwise absolute difference of `0.000e+00` against the CPU reference on physical NVIDIA A100, RTX 3090, H100, and RTX PRO 6000 GPUs.
 
-## Quick Example (C)
+## Example (C)
 
 ```c
 #include "tensorcore/lorentz.h"
@@ -50,8 +50,8 @@ tc_status_t st = tc_riemannian_adam_step_lorentz(
 
 ## Verification Coverage
 
-All geometric and quantum subsystems run on **every** backend build (macOS Metal, Linux CUDA, Linux CPU, Windows 11, ASan+UBSan) via:
+All geometric and quantum subsystems run on each backend build (macOS Metal, Linux CUDA, Linux CPU, Windows 11, ASan+UBSan) through the following tests:
 - `test_poincare`, `test_sphere`, `test_product_manifold`
 - `test_quantum_gates`, `test_phase_attention`
 - `test_riemannian_adam`, `test_riemannian_offmanifold`, `test_riemannian_adam_parity`, `test_lorentz_stiefel_riemannian_diloco`
-- Rust integration tests in `bindings/rust/tensorcore-rs/tests/substrate_smoke.rs` (15/15 PASS).
+- Rust integration tests in `bindings/rust/tensorcore-rs/tests/substrate_smoke.rs`, 15 of 15 passing.

@@ -1,16 +1,16 @@
 # GLC-UNI1 Mixed-Precision Paged Split-K Decode & Async Compaction
 
-`include/tensorcore/glc_kv_decode.h` provides a **bitwise M-invariant** Split-K paged decode attention kernel over heterogeneous mixed-precision KV pages (`FP32`, `Q8_0`, `TQ4`, `TQ3`, `TQ2P5`) paired with an **async in-VRAM GPU page-compaction kernel** (zero CPU bounce).
+`include/tensorcore/glc_kv_decode.h` provides a **bitwise M-invariant** Split-K paged decode attention kernel over heterogeneous mixed-precision KV pages (`FP32`, `Q8_0`, `TQ4`, `TQ3`, `TQ2P5`), paired with an async in-VRAM GPU page-compaction kernel that performs no host roundtrip.
 
-## Why Heterogeneous Mixed-Precision KV Pages?
+## Rationale for Heterogeneous Mixed-Precision KV Pages
 
-Long-context autoregressive decoding is memory-bandwidth and VRAM-capacity bound, and not all tokens or key dimensions are equally sensitive to quantization:
+Long-context autoregressive decoding is bound by memory bandwidth and VRAM capacity, and tokens and key dimensions differ in their sensitivity to quantization, so the format is selected per page:
 
 - **Attention sinks & recent hot pages** stay in high precision (`Q8_0` or `FP32`).
 - **Mid-age pages** demote non-RoPE key slices and values to 4-bit (`TQ4`) while keeping RoPE key slices (`k_rope_dim`) at `Q8_0`.
 - **Cold / ultra-cold pages** demote non-RoPE keys and values to 3-bit (`TQ3`) or 2.5-bit (`TQ2P5`) while keeping `k_rope_dim` at `TQ4`.
 
-Every physical page carries its own independent `(fmt_k_rope, fmt_k_nope, fmt_v)` descriptors, so a single sequence can seamlessly mix all five formats across its block table with zero host re-packing at decode time.
+Every physical page carries its own independent `(fmt_k_rope, fmt_k_nope, fmt_v)` descriptors, so a single sequence can mix all five formats across its block table with no host re-packing at decode time.
 
 ## Supported Formats & Exact Bit-Packing
 
@@ -37,7 +37,7 @@ For speculative decoding, batched serving, and exact replay, the output for any 
 
 ## Async In-VRAM GPU Page Compaction
 
-`tc_glc_kv_compact_page()` re-quantizes a physical page (e.g. `Q8_0 → TQ4 → TQ3 → TQ2P5`) directly inside GPU VRAM on a caller-supplied `cudaStream_t` (`on_device = 1`), with **zero host roundtrip**. Each CUDA block handles one `(token_slot, kv_head)` vector, dequantizes into shared memory, computes exact `amax`, and packs directly into the destination device buffers.
+`tc_glc_kv_compact_page()` re-quantizes a physical page (for example `Q8_0 → TQ4 → TQ3 → TQ2P5`) directly inside GPU VRAM on a caller-supplied `cudaStream_t` (`on_device = 1`), without a host roundtrip. Each CUDA block handles one `(token_slot, kv_head)` vector, dequantizes into shared memory, computes exact `amax`, and packs directly into the destination device buffers.
 
 ## Minimal C Example
 
@@ -71,7 +71,7 @@ tc_status_t st = tc_glc_kv_decode_splitk(
 
 ## Verified Hardware Parity (`v0.2.0`)
 
-Verified by `tests/test_glc_kv_decode.c` across all five formats (`FP32`, `Q8_0`, `TQ4`, `TQ3`, `TQ2P5`) on `64/192/256` (`4 KV / 24 Q`, QK-norm + output gate):
+Verified by `tests/test_glc_kv_decode.c` across all five formats (`FP32`, `Q8_0`, `TQ4`, `TQ3`, `TQ2P5`) at `k_rope_dim = 64`, `k_nope_dim = 192`, and `v_dim = 256`, with 4 KV heads and 24 query heads, QK-norm and the output gate enabled:
 
 | Hardware Target | Bitwise M-Invariance (`M=1` vs `4` vs `16`) | GPU vs CPU Parity (`max_diff`) | Async In-VRAM Compaction |
 |---|---|---|---|

@@ -1,15 +1,14 @@
 # Benchmarks
 
-This page collects measured numbers, the harnesses that produce them, and
-how to reproduce them on your hardware. Reference points come from the
-public literature (Apple's reported peaks, MLX on equivalent hardware,
-llama.cpp, the metal-flash-attention project).
+Reference points come from the public literature, namely Apple's
+reported peaks, MLX on equivalent hardware, llama.cpp, and the
+metal-flash-attention project.
 
 The numbers below were taken on **Apple M2 Ultra (76-core GPU, 144 GB
 working set)** with `[tensorcore] family=Apple8 bf16_sg=no i8_sg=no
-tensorops_m5=no` — i.e. the simdgroup_matrix path, no Metal 4. The
-library binary is the same one tested by `ctest --test-dir build` and
-the numbers reproduce inside ±5%.
+tensorops_m5=no`, which is the simdgroup_matrix path without Metal 4.
+The library binary is the same one tested by `ctest --test-dir build`,
+and the numbers reproduce inside ±5%.
 
 ## GEMM, square shapes (`v0.2.0` measured on Apple M2 Ultra)
 
@@ -19,7 +18,7 @@ the numbers reproduce inside ±5%.
 | 512³ | F16 | 0.33 ms | 0.82 | simdgroup_matrix |
 | 1024³ | F16 | 0.45 ms | 4.80 | simdgroup_matrix |
 | 2048³ | F16 | 1.54 ms | 11.19 | simdgroup_matrix |
-| **4096³** | **F16** | **6.48 ms** | **21.22** | **async_db (`BK=16`, beats Apple MPS FP32 `20.66 TFLOPS / 6.65 ms`)** |
+| **4096³** | **F16** | **6.48 ms** | **21.22** | **async_db (`BK=16`), against Apple MPS FP32 at `20.66 TFLOPS / 6.65 ms` on the same shape** |
 | 256³ | F32 | 0.38 ms | 0.09 | simdgroup_matrix |
 | 512³ | F32 | 0.48 ms | 0.56 | simdgroup_matrix |
 | 1024³ | F32 | 1.47 ms | 1.46 | simdgroup_matrix |
@@ -30,9 +29,9 @@ the numbers reproduce inside ±5%.
 
 The portable CPU backend delegates fp32 and fp16 GEMM to CBLAS when
 available (Accelerate on macOS, OpenBLAS / MKL / Netlib on Linux). With
-CBLAS, throughput is competitive with native BLAS code; without it,
-the triple-loop reference still runs (correctness-first, ~1 GFLOPS).
-Detected at CMake time:
+CBLAS, throughput is comparable to calling the host BLAS directly;
+without it, the triple-loop reference still runs at about 1 GFLOPS,
+which is correctness-first. The selection is detected at CMake time:
 
 ```
 -- tensorcore: CBLAS via Accelerate                 (on macOS)
@@ -49,7 +48,7 @@ OPENBLAS_NUM_THREADS=44 TC_BENCH_DTYPES=f32 TC_BENCH_SIZES=1024,2048,4096 \
   TC_BENCH_WARMUP=1 TC_BENCH_ITERS=3 ./build-cpu/bench/bench_gemm
 ```
 
-### Measured: Dual-socket 88-core Xeon E5-2699 v4 (OpenBLAS)
+### Measured on a dual-socket 88-core Xeon E5-2699 v4 with OpenBLAS
 
 | Shape | dtype | Threads | Time | Throughput | vs reference |
 |---|---|---:|---:|---:|---:|
@@ -58,37 +57,41 @@ OPENBLAS_NUM_THREADS=44 TC_BENCH_DTYPES=f32 TC_BENCH_SIZES=1024,2048,4096 \
 | 2048³ | F32 | 44 (1 socket) | 14.26 ms | **1.20 TFLOPS** | — |
 | 4096³ | F32 | 44 (1 socket) | 102.75 ms | **1.34 TFLOPS** | — |
 
-For reference, M2 Ultra GPU fp32 at 4096³ is 2.46 TFLOPS. A dual-socket Xeon
-through tensorcore reaches ~55% of M2 Ultra's fp32 throughput — a
-legitimately useful CPU compute peer, not just a memory tier.
+For comparison, M2 Ultra GPU fp32 at 4096³ is 2.46 TFLOPS, so the
+dual-socket Xeon through tensorcore reaches about 55% of M2 Ultra's fp32
+throughput at that shape.
 
-NUMA pinning matters: 44 threads = one socket is the sweet spot on
-dual-socket Xeon hosts. 88 threads (both sockets) degrades due to cross-
-socket cache traffic. Use `OPENBLAS_NUM_THREADS=44` or
+NUMA pinning affects the result, and 44 threads on one socket is the
+best configuration measured on these dual-socket Xeon hosts. Running 88
+threads across both sockets degrades throughput through cross-socket
+cache traffic. Use `OPENBLAS_NUM_THREADS=44` or
 `numactl --cpunodebind=0 --membind=0` for strict pinning.
 
-fp16 GEMM currently goes through a dequant -> sgemm -> requant path.
-The dequant/requant passes use thread-local fp32 scratch and OpenMP when
-available, but the path is still bounded by conversion bandwidth rather
-than the host BLAS peak.
+fp16 GEMM currently goes through a dequant -> sgemm -> requant path. The
+dequant and requant passes use thread-local fp32 scratch and OpenMP when
+available, although the path remains bounded by conversion bandwidth
+rather than by the host BLAS peak.
 
 The CPU build reports `family=Apple0` (= `TC_FAMILY_UNKNOWN`) and
-`device=portable-cpu`; this is documented behavior, not a misfire. See
-[family_gating.md](family_gating.md).
+`device=portable-cpu`, which is documented behavior rather than a
+misfire. See [family_gating.md](family_gating.md).
 
 Reference points:
-- MLX on M3 Max: ~13.3 TFLOPS fp16 (philipturner/metal-benchmarks).
-- Apple MPS FP32 on M2 Ultra (`4096³`): `20.66 TFLOPS` (`6.65 ms`).
-- M2 Ultra fp16 theoretical peak: ~27 TFLOPS at 76-core × 1.4 GHz.
-- H100 fp16 tensor-core peak: ~1500 TFLOPS (per-chip; not per-watt).
+- MLX on M3 Max: about 13.3 TFLOPS fp16 (philipturner/metal-benchmarks).
+- Apple MPS FP32 on M2 Ultra at `4096³`: `20.66 TFLOPS` (`6.65 ms`).
+- M2 Ultra fp16 theoretical peak: about 27 TFLOPS at 76 cores × 1.4 GHz.
+- H100 fp16 tensor-core peak: about 1500 TFLOPS per chip, not per watt.
 
-In `v0.2.0`, TensorCore's 8.0 KB `BK=16` double-buffered overlapped async DMA
-kernel (`tc_gemm_f16_f32_async_db`) exceeds the 20 TFLOPS target at **21.22
-TFLOPS (`6.48 ms`)** on M2 Ultra (~78.6% of peak), beating Apple MPS.
+In `v0.2.0`, the 8.0 KB `BK=16` double-buffered overlapped async-DMA
+kernel (`tc_gemm_f16_f32_async_db`) exceeds the 20 TFLOPS target at
+**21.22 TFLOPS (`6.48 ms`)** at 4096³ fp16 on M2 Ultra, which is about
+78.6% of the 27 TFLOPS theoretical peak and above the Apple MPS FP32
+figure of 20.66 TFLOPS on the same shape.
 
-Small-shape numbers (256-512) are warmup- and dispatch-overhead-dominated;
-treat 1024+ as the load-bearing data. The async batched stream amortizes
-small-shape dispatch overhead — see the inference numbers below.
+Small-shape numbers at 256 and 512 are dominated by warmup and dispatch
+overhead, so 1024 and above is the load-bearing data. The async batched
+stream amortizes small-shape dispatch overhead; see the inference
+numbers below.
 
 ## FlashAttention-2 forward (`v0.2.0` measured on Apple M2 Ultra)
 
@@ -97,7 +100,7 @@ small-shape dispatch overhead — see the inference numbers below.
 | **1 × 32 × 4096 × 64** | **F16** | 19.70 ms | **7.23 ms** | **2.73×** | `2.60e-4` |
 | **1 × 32 × 4096 × 128** | **F16** | 41.00 ms | **12.87 ms** | **3.19×** | `2.62e-4` |
 
-Baseline smaller-shape sweep (`D=64`):
+Baseline smaller-shape sweep at `D=64`:
 
 | Shape (B × H × S × D, causal=1) | dtype | Time | TFLOPS | Backend |
 |---|---|---:|---:|---|
@@ -108,16 +111,16 @@ Baseline smaller-shape sweep (`D=64`):
 | 1 × 16 × 4096 × 64 | F16 | 10.55 ms | 6.51 | simdgroup_matrix |
 | **1 × 32 × 4096 × 64** | **F16** | **19.43 ms** | **7.07** | simdgroup_matrix |
 
-Reference: Apple's `metal-flash-attention` (MFA) project reports ~9-10
-TFLOPS at the same D=64 shape, fully hand-tuned. We close that gap in
-v0.2 with their patterns (Br=64 D=128 via aliased TG memory, K-block
-early exit).
+Apple's `metal-flash-attention` (MFA) project reports about 9-10 TFLOPS
+at the same D=64 shape from a fully hand-tuned kernel. The v0.2 kernel
+narrows that gap using their patterns, specifically Br=64 at D=128 via
+aliased threadgroup memory and K-block early exit.
 
-D=128 lands in `bench/bench_attention.c` once the v0.2 D=128 tile retune
-ships — today the kernel is correctness-validated but the throughput-tuned
-configuration only exists for D=64.
+D=128 enters `bench/bench_attention.c` once the v0.2 D=128 tile retune
+is complete. The D=128 kernel is correctness-validated today, although
+the throughput-tuned configuration exists only for D=64.
 
-## Quantized inference — synthetic 7B Q4_0 decode (measured)
+## Quantized inference, synthetic 7B Q4_0 decode (measured)
 
 ```
 hidden=4096 heads=32 head_dim=128 mlp_dim=11008 layers=32
@@ -128,19 +131,21 @@ Q4_0 weight footprint per token: ~3.39 GB
 |---|---:|---:|---:|
 | **async batched stream** | **186.3** | **632.2** | **~79%** |
 
-Reference: llama.cpp on M2 Ultra reports ~55-65 tok/s at the same shape.
-Theoretical ceiling (M2 Ultra LPDDR5 at ~800 GB/s) is ~220 tok/s. The
-async-batched harness is at ~85% of theoretical, **clearing llama.cpp by
-3-3.5×** on pure Q4_0 GEMV throughput.
+llama.cpp on M2 Ultra reports about 55-65 tok/s at the same shape. The
+theoretical ceiling on M2 Ultra LPDDR5 at about 800 GB/s is about 220
+tok/s, so the async-batched harness at 186.3 tok/s is at about 85% of
+that token-rate ceiling and about 79% of the bandwidth ceiling, which is
+3 to 3.5× the llama.cpp figure on pure Q4_0 GEMV throughput.
 
-Important caveat: the bench measures Q4_0 GEMV only — it excludes
-attention, softmax, RoPE, and RMSnorm. End-to-end inference will land
-lower; the real comparison to llama.cpp is "the GEMV core is now faster,
-the rest of the loop is still active integration work."
+The bench measures Q4_0 GEMV only, excluding attention, softmax, RoPE,
+and RMSnorm, so end-to-end inference will land lower. The comparison to
+llama.cpp at this scope covers the GEMV core alone, and the rest of the
+decode loop is still integration work.
 
-Bench: `bench/bench_inference_7b.c`. Doesn't load a real model — allocates
-random Q4_0 weights at the 7B llama shape (32 layers × hidden=4096 ×
-mlp=11008) and times the per-token GEMV work across 20 tokens × 5 repeats.
+Bench: `bench/bench_inference_7b.c`. It does not load a real model;
+instead it allocates random Q4_0 weights at the 7B llama shape
+(32 layers × hidden=4096 × mlp=11008) and times the per-token GEMV work
+across 20 tokens × 5 repeats.
 
 ## How to reproduce
 
@@ -157,8 +162,9 @@ cmake --build build -j
 ctest --test-dir build --output-on-failure
 ```
 
-31/31 should pass on Apple M2 Ultra in roughly 5-15 s. The default CTest
-suite is 27 library/package tests plus four executable example smokes:
+31 of 31 should pass on Apple M2 Ultra in roughly 5-15 s. The default
+CTest suite is 27 library and package tests plus four executable example
+smokes:
 
 ```
 test_device, test_gemm_f32, test_gemm_f16, test_gemm_bf16, test_gemm_i8
@@ -181,9 +187,9 @@ example_mesh_training_demo_checkpoint
 ./build/bench/bench_gemm
 ```
 
-Sweeps 256..4096 across fp16 / fp32 and prints median throughput plus
-backend. GPU-scale results print as TFLOPS; tiny or CPU-scale results
-print as GFLOPS. Reproduces the table above inside ±5%.
+Sweeps 256 to 4096 across fp16 and fp32 and prints median throughput
+plus backend. GPU-scale results print as TFLOPS, while tiny or CPU-scale
+results print as GFLOPS. This reproduces the table above inside ±5%.
 
 Use the same binary for bounded smoke or CPU runs:
 
@@ -199,7 +205,7 @@ TC_BENCH_DTYPES=f32 TC_BENCH_SIZES=256,512 TC_BENCH_WARMUP=1 TC_BENCH_ITERS=3 \
 ```
 
 Sweeps common transformer shapes at D=64 fp16 with causal masking, batch
-of 1, head counts {8, 16, 32}. Prints median TFLOPS.
+of 1, and head counts {8, 16, 32}. Prints median TFLOPS.
 
 ### Inference (synthetic Q4_0 7B)
 
@@ -208,47 +214,47 @@ of 1, head counts {8, 16, 32}. Prints median TFLOPS.
 ```
 
 Prints token-rate and effective-bandwidth numbers. The current default
-uses the async-batched stream path; sync-per-call is the fallback when
-no stream is supplied.
+uses the async-batched stream path, and sync-per-call is the fallback
+when no stream is supplied.
 
-### Try the 128×128 tile
+### The 128×128 tile
 
 ```sh
 TC_USE_128_TILE=1 ./build/bench/bench_gemm
 ```
 
-v0.1 regresses (~10 TFLOPS @ 4096³ vs ~18 for the 64×64 tile). v0.2 retunes.
+On v0.1 this regresses to about 10 TFLOPS at 4096³ on M2 Ultra, against
+about 18 TFLOPS for the 64×64 tile in the same release. v0.2 retunes it.
 
-### Try the older Q4_0 kernel
+### The older Q4_0 kernel
 
 ```sh
 TC_Q4_USE_V1=1 ./build/bench/bench_inference_7b
 ```
 
-For comparison against the v0.1.6+ default (gemm_quantized_v2.metal). The
-v1 kernel is the original "1 simdgroup per output cell" path; v2 packs
-more output cells per simdgroup.
+This compares against the v0.1.6+ default
+(`gemm_quantized_v2.metal`). The v1 kernel assigns one simdgroup per
+output cell; v2 packs more output cells per simdgroup.
 
 ## How the numbers are taken
 
-All bench harnesses follow the same pattern:
+All bench harnesses follow the same pattern.
 
-1. Allocate inputs once, fill with non-zero data (values don't matter for
-   timing; we want predictable memory traffic).
-2. Warmup: 3 calls (lets the pipeline cache + buffer pool stabilize).
-3. Measure: 10-20 calls timed with `clock_gettime(CLOCK_MONOTONIC)`
+1. Allocate inputs once and fill with non-zero data. The values do not
+   affect timing; the goal is predictable memory traffic.
+2. Warmup of 3 calls, which lets the pipeline cache and buffer pool
+   stabilize.
+3. Measure 10-20 calls timed with `clock_gettime(CLOCK_MONOTONIC)`
    between sync points.
-4. Report median time, derive TFLOPS as `2 * M * N * K / time` (counting
-   one multiply-add as 2 FLOPs).
+4. Report median time and derive TFLOPS as `2 * M * N * K / time`,
+   counting one multiply-add as 2 FLOPs.
 
-The inference bench is the exception: 20 tokens × 5 repeats × 32 layers,
-all GEMVs batched into a single stream, with the sync at the end of the
-20-token sequence. This is exactly the loop a real decode runtime would
-execute (minus attention/norms).
+The inference bench differs, running 20 tokens × 5 repeats × 32 layers
+with all GEMVs batched into a single stream and the sync at the end of
+the 20-token sequence. This matches the loop a decode runtime would
+execute, excluding attention and norms.
 
 ## Per-watt comparison
-
-The single number that captures the structural advantage:
 
 | Workload | M3 Max | H100 | Ratio |
 |---|---|---|---|
@@ -256,25 +262,25 @@ The single number that captures the structural advantage:
 | Idle power | ~5 W | ~50-70 W | ~10× |
 | Cold start | ~0 ms | seconds (CUDA init, model load) | unbounded |
 
-This is silicon physics, not software. The unified memory, the integrated
-NPU, the lack of PCIe — all combined make Apple Silicon structurally
-better at inference per watt than any discrete GPU. tensorcore's job is
-to make sure the software stack doesn't squander that advantage; on the
-Q4_0 7B GEMV path we're now ~3× ahead of llama.cpp's published numbers
-on the same chip.
+These ratios follow from the hardware rather than from the software
+stack. Unified memory, the integrated NPU, and the absence of PCIe
+together give Apple Silicon a higher inference throughput per watt than
+the discrete GPUs compared here. The role of tensorcore is to retain
+that advantage in the software path, and on the Q4_0 7B GEMV path it
+reaches about 3× llama.cpp's published numbers on the same chip.
 
-## What we don't claim
+## Claims not supported by these measurements
 
-- We don't beat H100 on per-chip raw fp16 TFLOPS. Won't happen this year
-  no matter what we ship.
-- We don't have a "head-to-head training benchmark" against an H100
-  cluster yet; the local GLOO substrate is in place, but the TB5/JACCL
-  distributed path is v0.5 work.
-- The Q4_0 decode numbers are *synthetic* (random weights, no real model
-  semantics); they measure the GEMV throughput, not end-to-end generation
-  quality. End-to-end inference adds attention, softmax, RoPE, and RMSnorm
-  to the per-token cost; the real comparison vs llama.cpp on a complete
-  decode loop is a v0.2 task.
+- These kernels do not exceed H100 per-chip raw fp16 TFLOPS, and no
+  release this year targets that.
+- There is no head-to-head training benchmark against an H100 cluster.
+  The local GLOO substrate is in place, and the TB5/JACCL distributed
+  path is v0.5 work.
+- The Q4_0 decode numbers are synthetic, using random weights with no
+  real model semantics, so they measure GEMV throughput rather than
+  end-to-end generation quality. End-to-end inference adds attention,
+  softmax, RoPE, and RMSnorm to the per-token cost, and the comparison
+  against llama.cpp on a complete decode loop is a v0.2 task.
 
 ## Where to find the harness source
 
@@ -284,24 +290,24 @@ on the same chip.
 | FlashAttention TFLOPS | `bench/bench_attention.c` |
 | 7B Q4_0 decode latency | `bench/bench_inference_7b.c` |
 
-All three are small (~150 lines each), depend only on the public C ABI,
-and link `libtensorcore.dylib` directly. Adapt freely.
+All three are about 150 lines each, depend only on the public C ABI, and
+link `libtensorcore.dylib` directly. Adapt freely.
 
 ## Per-chip projections
 
-Rough TFLOPS ceilings the v0.2-v0.3 kernels should hit at fp16:
+Approximate fp16 TFLOPS ceilings for the v0.2 to v0.3 kernels:
 
 | Chip | Cores | Clock | Theoretical fp16 | v0.2 target (75% of peak) |
 |---|---:|---:|---:|---:|
 | M1 Max (Apple7) | 32 | 1.3 GHz | ~10 TFLOPS | ~7.5 |
 | M2 Max (Apple8) | 38 | 1.4 GHz | ~13 TFLOPS | ~10 |
-| **M2 Ultra (Apple8)** | **76** | **1.4 GHz** | **~27 TFLOPS** | **~20 (measured 17.88 today)** |
+| **M2 Ultra (Apple8)** | **76** | **1.4 GHz** | **~27 TFLOPS** | **~20 (measured 21.22 at 4096³ fp16)** |
 | M3 Max (Apple9) | 40 | 1.4 GHz | ~14 TFLOPS | ~10.5 |
 | M4 Max (Apple9) | 40 | 1.5 GHz | ~16 TFLOPS | ~12 |
-| M5 Max (Apple10) | 40 | 1.5 GHz | ~80-110 TFLOPS (TensorOps) | depends on TensorOps perf |
+| M5 Max (Apple10) | 40 | 1.5 GHz | ~80-110 TFLOPS (TensorOps) | depends on measured TensorOps throughput |
 | M5 Ultra (Apple10) | 80 | 1.5 GHz | ~160-220 TFLOPS (TensorOps) | pending M5 hardware |
 
-The M5 jump is real but speculative until we measure: Apple reports a 4×
-speedup on small-shape matmul from the "neural accelerators." The number
-above assumes the speedup transfers to the moderate-shape (4096³) case.
-We'll know in v0.3.
+The M5 figures are projections and remain unmeasured. Apple reports a 4×
+speedup on small-shape matmul from the neural accelerators, and the
+numbers above assume that speedup transfers to the moderate-shape
+(4096³) case, which has not been tested.

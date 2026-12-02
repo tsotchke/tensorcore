@@ -50,7 +50,7 @@ simdgroups × 32 = 512 threads per CTA with 16 fp32 accumulator fragments
 per simdgroup. That's enough to throttle occupancy on Apple7-9.
 
 The fix is the v0.2 retune: smaller per-simdgroup fragment count (TM=2,
-TN=4) with WM=4×WN=2 sg grid. See [gemm.md § Why 64×64 and not 128×128](gemm.md#why-6464-and-not-128128).
+TN=4) with WM=4×WN=2 sg grid. See [gemm.md § Selection of the 64×64 tile over 128×128](gemm.md#selection-of-the-6464-tile-over-128128).
 
 Today: only use `TC_USE_128_TILE=1` if you're benching it; the default
 64×64 is faster at all shapes on M1-M4.
@@ -64,7 +64,7 @@ In `v0.2.0`, holding `Q` permanently in registers (`q_frag[16]`) freed `sQ` as
 a dedicated `sV` buffer for dual-DMA pipelining and unlocked zero-spill
 `Br = Bc = 32` (`WM=4, WN=2`, 256 threads) at `D=128`, cutting latency to
 **`12.87 ms` (`3.19×` speedup)** even on Apple8. See
-[attention.md § v0.2.0 forward](attention.md#v020-forward-the-pipelined-q-in-registers-rewrite).
+[attention.md § v0.2.0 forward](attention.md#v020-forward-rewrite-with-q-in-registers).
 
 ## "Why does the bench report different TFLOPS than `2 × M × N × K / time`?"
 
