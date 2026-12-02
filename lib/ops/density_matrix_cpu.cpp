@@ -68,56 +68,52 @@ extern "C" void tc_dmstate_apply_1q_unitary(float* rho, int n_qubits,
     float Ud[8];
     unitary_conj_transpose(U, Ud);
 
-    /* Working memory: full row of `dim` complex values for the
-     * intermediate B = U · ρ, processed row-wise then column-wise. */
-    std::vector<float> tmp(2 * dim * dim);
-    std::memcpy(tmp.data(), rho, 2 * dim * dim * sizeof(float));
-
-    /* Step 1: rho ← U · ρ. For each column j, sweep pairs of rows
-     * (i0, i1) differing only in `qubit`, and update them via U. */
-    for (size_t j = 0; j < dim; ++j) {
-        for (size_t base = 0; base < dim; base += stride2) {
-            for (size_t off = 0; off < step; ++off) {
-                const size_t i0 = base + off;
-                const size_t i1 = i0 + step;
-                const float a_re = tmp[2 * (i0 * dim + j)];
-                const float a_im = tmp[2 * (i0 * dim + j) + 1];
-                const float b_re = tmp[2 * (i1 * dim + j)];
-                const float b_im = tmp[2 * (i1 * dim + j) + 1];
+    /* Step 1: rho ← U · ρ, completely in-place with contiguous row-major inner loop.
+     * Pairs (i0, i1) differing only in `qubit` are disjoint, so no scratch buffer
+     * or memcpy is needed, and iterating j innermost maximizes L1 cache locality. */
+    for (size_t base = 0; base < dim; base += stride2) {
+        for (size_t off = 0; off < step; ++off) {
+            const size_t i0 = base + off;
+            const size_t i1 = i0 + step;
+            float* r0 = rho + 2 * i0 * dim;
+            float* r1 = rho + 2 * i1 * dim;
+            for (size_t j = 0; j < dim; ++j) {
+                const float a_re = r0[2 * j];
+                const float a_im = r0[2 * j + 1];
+                const float b_re = r1[2 * j];
+                const float b_im = r1[2 * j + 1];
                 /* new_a = U[0,0]·a + U[0,1]·b */
-                rho[2 * (i0 * dim + j)]     = U[0]*a_re - U[1]*a_im + U[2]*b_re - U[3]*b_im;
-                rho[2 * (i0 * dim + j) + 1] = U[0]*a_im + U[1]*a_re + U[2]*b_im + U[3]*b_re;
+                r0[2 * j]     = U[0]*a_re - U[1]*a_im + U[2]*b_re - U[3]*b_im;
+                r0[2 * j + 1] = U[0]*a_im + U[1]*a_re + U[2]*b_im + U[3]*b_re;
                 /* new_b = U[1,0]·a + U[1,1]·b */
-                rho[2 * (i1 * dim + j)]     = U[4]*a_re - U[5]*a_im + U[6]*b_re - U[7]*b_im;
-                rho[2 * (i1 * dim + j) + 1] = U[4]*a_im + U[5]*a_re + U[6]*b_im + U[7]*b_re;
+                r1[2 * j]     = U[4]*a_re - U[5]*a_im + U[6]*b_re - U[7]*b_im;
+                r1[2 * j + 1] = U[4]*a_im + U[5]*a_re + U[6]*b_im + U[7]*b_re;
             }
         }
     }
 
-    /* Step 2: rho ← (U·ρ) · U† = rho · U†. For each row i, sweep pairs
-     * of cols (j0, j1) differing only in `qubit`, and update via U†. */
-    std::memcpy(tmp.data(), rho, 2 * dim * dim * sizeof(float));
+    /* Step 2: rho ← (U·ρ) · U† = rho · U†, completely in-place.
+     * For each row i, pairs (j0, j1) differing only in `qubit` are disjoint. */
+    const float u00r = Ud[0], u00i = Ud[1];
+    const float u01r = Ud[2], u01i = Ud[3];
+    const float u10r = Ud[4], u10i = Ud[5];
+    const float u11r = Ud[6], u11i = Ud[7];
     for (size_t i = 0; i < dim; ++i) {
+        float* row = rho + 2 * i * dim;
         for (size_t base = 0; base < dim; base += stride2) {
             for (size_t off = 0; off < step; ++off) {
                 const size_t j0 = base + off;
                 const size_t j1 = j0 + step;
-                const float a_re = tmp[2 * (i * dim + j0)];
-                const float a_im = tmp[2 * (i * dim + j0) + 1];
-                const float b_re = tmp[2 * (i * dim + j1)];
-                const float b_im = tmp[2 * (i * dim + j1) + 1];
-                /* For row vector v multiplied by U† on the right:
-                 *   (v · U†)[j0] = v[j0] · Ud[0,0] + v[j1] · Ud[1,0]
-                 *   (v · U†)[j1] = v[j0] · Ud[0,1] + v[j1] · Ud[1,1]
-                 * where Ud = U† has Ud[r][c] = conj(U[c][r]). */
-                const float u00r = Ud[0], u00i = Ud[1];
-                const float u01r = Ud[2], u01i = Ud[3];
-                const float u10r = Ud[4], u10i = Ud[5];
-                const float u11r = Ud[6], u11i = Ud[7];
-                rho[2 * (i * dim + j0)]     = a_re*u00r - a_im*u00i + b_re*u10r - b_im*u10i;
-                rho[2 * (i * dim + j0) + 1] = a_re*u00i + a_im*u00r + b_re*u10i + b_im*u10r;
-                rho[2 * (i * dim + j1)]     = a_re*u01r - a_im*u01i + b_re*u11r - b_im*u11i;
-                rho[2 * (i * dim + j1) + 1] = a_re*u01i + a_im*u01r + b_re*u11i + b_im*u11r;
+                const float a_re = row[2 * j0];
+                const float a_im = row[2 * j0 + 1];
+                const float b_re = row[2 * j1];
+                const float b_im = row[2 * j1 + 1];
+                /* (v · U†)[j0] = v[j0] · Ud[0,0] + v[j1] · Ud[1,0]
+                 * (v · U†)[j1] = v[j0] · Ud[0,1] + v[j1] · Ud[1,1] */
+                row[2 * j0]     = a_re*u00r - a_im*u00i + b_re*u10r - b_im*u10i;
+                row[2 * j0 + 1] = a_re*u00i + a_im*u00r + b_re*u10i + b_im*u10r;
+                row[2 * j1]     = a_re*u01r - a_im*u01i + b_re*u11r - b_im*u11i;
+                row[2 * j1 + 1] = a_re*u01i + a_im*u01r + b_re*u11i + b_im*u11r;
             }
         }
     }
@@ -252,10 +248,11 @@ extern "C" void tc_dmstate_apply_kraus_1q(float* rho, int n_qubits, int qubit,
     /* ρ' = Σ_k K_k ρ K_k†. Allocate a zero accumulator, then for each
      * Kraus operator compute K · ρ_orig · K† and add to the accumulator. */
     const size_t N = tc_dmstate_size(n_qubits);
-    std::vector<float> rho_orig(N);
+    thread_local std::vector<float> rho_orig, rho_acc, rho_tmp;
+    rho_orig.resize(N);
+    rho_acc.assign(N, 0.0f);
+    rho_tmp.resize(N);
     std::memcpy(rho_orig.data(), rho, N * sizeof(float));
-    std::vector<float> rho_acc(N, 0.0f);
-    std::vector<float> rho_tmp(N);
 
     for (int k = 0; k < n_kraus; ++k) {
         const float* Kk = kraus_ops + 8 * k;
@@ -452,7 +449,9 @@ extern "C" void tc_dmstate_lindblad_step(float* rho, int n_qubits,
     const float dt = t / (float)eff_substeps;
     const float sqrt_dt = std::sqrt(std::fabs(dt));
     const size_t N = tc_dmstate_size(n_qubits);
-    std::vector<float> rho_k0(N), rho_k1(N);
+    thread_local std::vector<float> rho_k0, rho_k1;
+    rho_k0.resize(N);
+    rho_k1.resize(N);
 
     for (int step = 0; step < eff_substeps; ++step) {
         /* Hamiltonian Trotter (unitary conjugation: preserves Hermiticity, trace, positivity). */

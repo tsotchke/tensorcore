@@ -110,6 +110,7 @@ set(TC_BACKEND_INDEPENDENT_TESTS
     test_lorentz_stiefel_riemannian_diloco
     test_glc_kv_decode
     test_stress_adversarial
+    test_fuzz_differential
 )
 foreach(t IN LISTS TC_BACKEND_INDEPENDENT_TESTS)
     add_executable(${t} ${t}.c)

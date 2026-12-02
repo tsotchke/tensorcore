@@ -29,7 +29,8 @@ constexpr float kSingularTol   = 1e-12f;
 extern "C" float tc_metric_apply(tc_metric_fn fn, void* user,
                                  const float* point, int dim,
                                  const float* v, const float* w) {
-    std::vector<float> g(static_cast<size_t>(dim) * dim);
+    thread_local std::vector<float> g;
+    g.resize(static_cast<size_t>(dim) * dim);
     fn(point, dim, g.data(), user);
     double acc = 0.0;
     for (int i = 0; i < dim; ++i) {
@@ -44,7 +45,8 @@ extern "C" float tc_metric_apply(tc_metric_fn fn, void* user,
 
 extern "C" int tc_metric_inverse(const float* g, int dim, float* g_inv) {
     const int n = dim;
-    std::vector<float> aug(static_cast<size_t>(n) * 2 * n);
+    thread_local std::vector<float> aug;
+    aug.resize(static_cast<size_t>(n) * 2 * n);
     for (int i = 0; i < n; ++i) {
         for (int j = 0; j < n; ++j) {
             aug[i * 2 * n + j]       = g[i * n + j];
@@ -89,8 +91,10 @@ extern "C" float tc_metric_inverse_apply(tc_metric_fn fn, void* user,
                                          const float* point, int dim,
                                          const float* alpha,
                                          const float* beta) {
-    std::vector<float> g(static_cast<size_t>(dim) * dim);
-    std::vector<float> g_inv(static_cast<size_t>(dim) * dim);
+    thread_local std::vector<float> g, g_inv;
+    const size_t d2 = static_cast<size_t>(dim) * dim;
+    g.resize(d2);
+    g_inv.resize(d2);
     fn(point, dim, g.data(), user);
     if (tc_metric_inverse(g.data(), dim, g_inv.data()) != 0) {
         return 0.0f;
@@ -113,17 +117,20 @@ extern "C" int tc_metric_christoffel(tc_metric_fn fn, void* user,
     const int d = dim;
     const size_t d2 = static_cast<size_t>(d) * d;
 
-    std::vector<float> g0(d2);
+    thread_local std::vector<float> g0, g_inv, dg, p_plus, p_minus, g_plus, g_minus;
+    g0.resize(d2);
     fn(point, d, g0.data(), user);
-    std::vector<float> g_inv(d2);
+    g_inv.resize(d2);
     if (tc_metric_inverse(g0.data(), d, g_inv.data()) != 0) {
         return 1;
     }
 
     /* Partial ∂_a g_{ij} via central difference over each coordinate. */
-    std::vector<float> dg(static_cast<size_t>(d) * d2);  /* [a][i][j] */
-    std::vector<float> p_plus(d), p_minus(d);
-    std::vector<float> g_plus(d2), g_minus(d2);
+    dg.resize(static_cast<size_t>(d) * d2);  /* [a][i][j] */
+    p_plus.resize(d);
+    p_minus.resize(d);
+    g_plus.resize(d2);
+    g_minus.resize(d2);
     for (int a = 0; a < d; ++a) {
         std::memcpy(p_plus.data(),  point, sizeof(float) * d);
         std::memcpy(p_minus.data(), point, sizeof(float) * d);

@@ -33,7 +33,8 @@ int christoffel_accel(tc_metric_fn fn, void* user,
                        int d, float h_christ,
                        const float* p, const float* v,
                        float* a_out) {
-    std::vector<float> Gamma(static_cast<size_t>(d) * d * d);
+    thread_local std::vector<float> Gamma;
+    Gamma.resize(static_cast<size_t>(d) * d * d);
     if (tc_metric_christoffel(fn, user, p, d, h_christ, Gamma.data()) != 0) {
         return 1;
     }
@@ -58,16 +59,25 @@ extern "C" int tc_geodesic_step(tc_metric_fn fn, void* user,
                                  const float* pos_in, const float* vel_in,
                                  float* pos_out, float* vel_out) {
     const int d = dim;
-    std::vector<float> p1(d), v1(d), a1(d);
-    std::vector<float> p2(d), v2(d), a2(d);
-    std::vector<float> p3(d), v3(d), a3(d);
-    std::vector<float> p4(d), v4(d), a4(d);
+    thread_local std::vector<float> scratch;
+    scratch.resize(static_cast<size_t>(d) * 12);
+    float* p1 = scratch.data() + 0 * d;
+    float* v1 = scratch.data() + 1 * d;
+    float* a1 = scratch.data() + 2 * d;
+    float* p2 = scratch.data() + 3 * d;
+    float* v2 = scratch.data() + 4 * d;
+    float* a2 = scratch.data() + 5 * d;
+    float* p3 = scratch.data() + 6 * d;
+    float* v3 = scratch.data() + 7 * d;
+    float* a3 = scratch.data() + 8 * d;
+    float* p4 = scratch.data() + 9 * d;
+    float* v4 = scratch.data() + 10 * d;
+    float* a4 = scratch.data() + 11 * d;
 
     /* k1 */
-    std::memcpy(p1.data(), pos_in, sizeof(float) * d);
-    std::memcpy(v1.data(), vel_in, sizeof(float) * d);
-    if (christoffel_accel(fn, user, d, h_christoffel,
-                          p1.data(), v1.data(), a1.data()) != 0) {
+    std::memcpy(p1, pos_in, sizeof(float) * d);
+    std::memcpy(v1, vel_in, sizeof(float) * d);
+    if (christoffel_accel(fn, user, d, h_christoffel, p1, v1, a1) != 0) {
         return 1;
     }
 
@@ -76,8 +86,7 @@ extern "C" int tc_geodesic_step(tc_metric_fn fn, void* user,
         p2[i] = p1[i] + 0.5f * dt * v1[i];
         v2[i] = v1[i] + 0.5f * dt * a1[i];
     }
-    if (christoffel_accel(fn, user, d, h_christoffel,
-                          p2.data(), v2.data(), a2.data()) != 0) {
+    if (christoffel_accel(fn, user, d, h_christoffel, p2, v2, a2) != 0) {
         return 2;
     }
 
@@ -86,8 +95,7 @@ extern "C" int tc_geodesic_step(tc_metric_fn fn, void* user,
         p3[i] = p1[i] + 0.5f * dt * v2[i];
         v3[i] = v1[i] + 0.5f * dt * a2[i];
     }
-    if (christoffel_accel(fn, user, d, h_christoffel,
-                          p3.data(), v3.data(), a3.data()) != 0) {
+    if (christoffel_accel(fn, user, d, h_christoffel, p3, v3, a3) != 0) {
         return 3;
     }
 
@@ -96,8 +104,7 @@ extern "C" int tc_geodesic_step(tc_metric_fn fn, void* user,
         p4[i] = p1[i] + dt * v3[i];
         v4[i] = v1[i] + dt * a3[i];
     }
-    if (christoffel_accel(fn, user, d, h_christoffel,
-                          p4.data(), v4.data(), a4.data()) != 0) {
+    if (christoffel_accel(fn, user, d, h_christoffel, p4, v4, a4) != 0) {
         return 4;
     }
 
