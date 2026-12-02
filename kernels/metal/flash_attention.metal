@@ -1,12 +1,14 @@
 /*
  * tensorcore — fused FlashAttention-2 forward, head_dim = 64, Apple Silicon.
  *
- * v0.2 Apple7/8+ high-occupancy layout (15.4 KB <= 16 KB TG memory -> 2 TG/core):
+ * v0.2.1 Apple7/8+ fully-pipelined Q-in-registers layout (15.4 KB <= 16 KB -> 2 TG/core):
  *   - Br = Bc = 32, WM = 4, WN = 1 -> 4 simdgroups = 128 threads
- *   - Each simdgroup owns 8 query rows end-to-end (TN_S = 4, TN_O = 8):
- *     only 8 O_acc fragments/sg -> zero register spilling.
- *   - Overlaps simdgroup_async_copy of V into aliased sKV with fused SIMD
- *     online softmax (simd_max/simd_sum + exp2) and in-register diag(alpha) rescale.
+ *   - Q (8x64 per sg = 8 half 8x8 fragments) is held in registers for the entire
+ *     KV loop, eliminating 100% of sQ TG loads and freeing its 4 KB slot as sV.
+ *   - Separate sK (4 KB) and sV (4 KB) enable full dual-DMA pipelining:
+ *       * V[j]   async DMA overlaps with QK^T + fused SIMD softmax + diag(alpha) rescale
+ *       * K[j+1] async DMA overlaps with PV
+ *   - Branchless interior softmax fast path (99%+ of causal tiles) + #pragma unroll.
  */
 
 #include "metal_simdgroup_event.h"
@@ -90,8 +92,9 @@ kernel void tc_flash_attention_f16_d64(
     const float scale_log2 = softmax_scale * LOG2E;
     const float alibi_log2 = g_use_alibi ? (alibi_slopes[head_idx] * LOG2E) : 0.0f;
 
-    threadgroup half  sQ[FA_BR * D];
-    threadgroup half  sKV[FA_BC * D];
+    /* sV holds Q briefly during prologue, then acts as sV for the entire KV loop. */
+    threadgroup half  sV[FA_BC * D];
+    threadgroup half  sK[FA_BC * D];
     threadgroup float sS[FA_BR * FA_BC];
     threadgroup half  sP[FA_BR * FA_BC];
     threadgroup float m_row[FA_BR];
@@ -99,105 +102,147 @@ kernel void tc_flash_attention_f16_d64(
     threadgroup float alpha_row[FA_BR];
     threadgroup float sg_scratch[FA_WM * FA_WN * 64];
 
-    coop_load_d64_h4(sQ, Q + q_base, row0, seq_q, tid);
+    const uint Tc_all = (seq_kv + FA_BC - 1) / FA_BC;
+    uint first_block = 0;
+    if (g_use_window && row0 > window_size) {
+        first_block = (row0 - window_size) / FA_BC;
+    }
+    uint last_block = Tc_all;
+    if (g_causal) {
+        const uint max_kv_blk = (row0 + FA_BR - 1) / FA_BC + 1;
+        last_block = min(Tc_all, max_kv_blk);
+    }
+
+    /* Load Q into sV staging buffer, init m/l, and prime K[first_block] into sK. */
+    coop_load_d64_h4(sV, Q + q_base, row0, seq_q, tid);
     if (tid < FA_BR) {
         m_row[tid] = -INFINITY;
         l_row[tid] = 0.0f;
     }
+    if (first_block < last_block) {
+        const uint kv_col0 = first_block * FA_BC;
+        if (kv_col0 + FA_BC <= seq_kv) {
+            if (sgid == 0) {
+                tc::simdgroup_event ev_k0;
+                ev_k0.async_copy<half>(sK, D, ushort2(D, FA_BC),
+                                       K + k_base + kv_col0 * D, D, ushort2(D, FA_BC));
+                tc::simdgroup_event::wait(1, &ev_k0);
+            }
+        } else {
+            coop_load_d64_h4(sK, K + k_base, kv_col0, seq_kv, tid);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    /* Hoist Q (8x64 per simdgroup) permanently into registers; sV is now free! */
+    simdgroup_matrix<half, 8, 8> q_frag[FA_TN_O];
+    #pragma unroll
+    for (uint kk = 0; kk < FA_TN_O; ++kk) {
+        simdgroup_load(q_frag[kk], sV + sg_row0 * D + kk * 8, D);
+    }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     simdgroup_matrix<float, 8, 8> O_acc[FA_TN_O];
+    #pragma unroll
     for (uint j = 0; j < FA_TN_O; ++j) {
         O_acc[j] = simdgroup_matrix<float, 8, 8>(0.0f);
     }
 
     threadgroup float* my_scratch = sg_scratch + sgid * 64;
 
-    const uint Tc = (seq_kv + FA_BC - 1) / FA_BC;
-    uint first_block = 0;
-    if (g_use_window && row0 > window_size) {
-        first_block = (row0 - window_size) / FA_BC;
-    }
-
-    for (uint jblk = first_block; jblk < Tc; ++jblk) {
+    for (uint jblk = first_block; jblk < last_block; ++jblk) {
         const uint kv_col0 = jblk * FA_BC;
-        if (g_causal && (kv_col0 > row0 + FA_BR - 1)) break;
-
         const bool full_kv = (kv_col0 + FA_BC <= seq_kv);
+
+        /* ----- Stage 1: Start async DMA of V[jblk] into sV while running QK^T + softmax ----- */
+        tc::simdgroup_event ev_v;
         if (full_kv) {
             if (sgid == 0) {
-                tc::simdgroup_event ev_k;
-                ev_k.async_copy<half>(sKV, D, ushort2(D, FA_BC),
-                                      K + k_base + kv_col0 * D, D, ushort2(D, FA_BC));
-                tc::simdgroup_event::wait(1, &ev_k);
+                ev_v.async_copy<half>(sV, D, ushort2(D, FA_BC),
+                                      V + v_base + kv_col0 * D, D, ushort2(D, FA_BC));
             }
         } else {
-            coop_load_d64_h4(sKV, K + k_base, kv_col0, seq_kv, tid);
+            coop_load_d64_h4(sV, V + v_base, kv_col0, seq_kv, tid);
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        /* ----- S = Q @ K^T (8x32 per simdgroup, fp32 accum) ----- */
+        /* ----- S = Q_reg @ sK^T (8x32 per simdgroup, zero sQ TG loads!) ----- */
         simdgroup_matrix<float, 8, 8> S_acc[FA_TN_S];
+        #pragma unroll
         for (uint j = 0; j < FA_TN_S; ++j) {
             S_acc[j] = simdgroup_matrix<float, 8, 8>(0.0f);
         }
 
-        for (uint kk = 0; kk < D; kk += 8) {
-            simdgroup_matrix<half, 8, 8> q_frag;
-            simdgroup_load(q_frag, sQ + sg_row0 * D + kk, D);
+        #pragma unroll
+        for (uint kk = 0; kk < FA_TN_O; ++kk) {
+            #pragma unroll
             for (uint j = 0; j < FA_TN_S; ++j) {
                 simdgroup_matrix<half, 8, 8> k_frag;
-                simdgroup_load(k_frag, sKV + (j * 8) * D + kk, D, ulong2(0, 0), true);
-                simdgroup_multiply_accumulate(S_acc[j], q_frag, k_frag, S_acc[j]);
+                simdgroup_load(k_frag, sK + (j * 8) * D + kk * 8, D, ulong2(0, 0), true);
+                simdgroup_multiply_accumulate(S_acc[j], q_frag[kk], k_frag, S_acc[j]);
             }
         }
 
+        #pragma unroll
         for (uint j = 0; j < FA_TN_S; ++j) {
             simdgroup_store(S_acc[j], sS + sg_row0 * FA_BC + j * 8, FA_BC);
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
 
-        /* ----- Overlap async DMA of V with fused SIMD softmax + rescale ----- */
-        tc::simdgroup_event ev_v;
-        if (full_kv) {
-            if (sgid == 0) {
-                ev_v.async_copy<half>(sKV, D, ushort2(D, FA_BC),
-                                      V + v_base + kv_col0 * D, D, ushort2(D, FA_BC));
+        /* ----- Fused SIMD online softmax + sP store (branchless interior fast path) ----- */
+        bool any_rescale = false;
+        const bool interior = full_kv && !g_use_window && !g_use_alibi &&
+                              (!g_causal || (kv_col0 + FA_BC <= row0));
+        if (interior) {
+            #pragma unroll
+            for (uint dr = 0; dr < 8; ++dr) {
+                const uint r = sg_row0 + dr;
+                const float v = sS[r * FA_BC + slid] * scale_log2;
+                const float m_prev  = m_row[r];
+                const float row_max = simd_max(v);
+                const float m_new   = max(m_prev, row_max);
+
+                const float p = exp2(v - m_new);
+                const float l_partial = simd_sum(p);
+                sP[r * FA_BC + slid] = (half)p;
+
+                const float alpha = (m_prev > -1e30f) ? exp2(m_prev - m_new) : 0.0f;
+                if (alpha != 1.0f) any_rescale = true;
+                if (slid == 0) {
+                    m_row[r]     = m_new;
+                    l_row[r]     = alpha * l_row[r] + l_partial;
+                    alpha_row[r] = alpha;
+                }
             }
         } else {
-            coop_load_d64_h4(sKV, V + v_base, kv_col0, seq_kv, tid);
-        }
+            const uint gk = kv_col0 + slid;
+            const bool col_valid = (gk < seq_kv);
+            for (uint dr = 0; dr < 8; ++dr) {
+                const uint r  = sg_row0 + dr;
+                const uint gq = row0 + r;
 
-        const uint gk = kv_col0 + slid;
-        const bool col_valid = (gk < seq_kv);
-        bool any_rescale = false;
+                float v = sS[r * FA_BC + slid] * scale_log2;
+                if (!col_valid || (g_causal && gk > gq) ||
+                    (g_use_window && gq > gk + window_size)) {
+                    v = -INFINITY;
+                } else if (g_use_alibi) {
+                    v += alibi_log2 * (float)((int)gk - (int)gq);
+                }
 
-        for (uint dr = 0; dr < 8; ++dr) {
-            const uint r  = sg_row0 + dr;
-            const uint gq = row0 + r;
+                const float m_prev  = m_row[r];
+                const float row_max = simd_max(v);
+                const float m_new   = max(m_prev, row_max);
 
-            float v = sS[r * FA_BC + slid] * scale_log2;
-            if (!col_valid || (g_causal && gk > gq) ||
-                (g_use_window && gq > gk + window_size)) {
-                v = -INFINITY;
-            } else if (g_use_alibi) {
-                v += alibi_log2 * (float)((int)gk - (int)gq);
-            }
+                const float p = (v > -1e30f) ? exp2(v - m_new) : 0.0f;
+                const float l_partial = simd_sum(p);
+                sP[r * FA_BC + slid] = (half)p;
 
-            const float m_prev  = m_row[r];
-            const float row_max = simd_max(v);
-            const float m_new   = max(m_prev, row_max);
-
-            const float p = (v > -1e30f) ? exp2(v - m_new) : 0.0f;
-            const float l_partial = simd_sum(p);
-            sP[r * FA_BC + slid] = (half)p;
-
-            const float alpha = (m_prev > -1e30f) ? exp2(m_prev - m_new) : 0.0f;
-            if (alpha != 1.0f) any_rescale = true;
-            if (slid == 0) {
-                m_row[r]     = m_new;
-                l_row[r]     = alpha * l_row[r] + l_partial;
-                alpha_row[r] = alpha;
+                const float alpha = (m_prev > -1e30f) ? exp2(m_prev - m_new) : 0.0f;
+                if (alpha != 1.0f) any_rescale = true;
+                if (slid == 0) {
+                    m_row[r]     = m_new;
+                    l_row[r]     = alpha * l_row[r] + l_partial;
+                    alpha_row[r] = alpha;
+                }
             }
         }
         simdgroup_barrier(mem_flags::mem_threadgroup);
@@ -212,6 +257,7 @@ kernel void tc_flash_attention_f16_d64(
             simdgroup_barrier(mem_flags::mem_threadgroup);
             simdgroup_matrix<float, 8, 8> diag_frag;
             simdgroup_load(diag_frag, my_scratch, 8);
+            #pragma unroll
             for (uint j = 0; j < FA_TN_O; ++j) {
                 simdgroup_matrix<float, 8, 8> rescaled;
                 simdgroup_multiply(rescaled, diag_frag, O_acc[j]);
@@ -219,20 +265,44 @@ kernel void tc_flash_attention_f16_d64(
             }
         }
 
+        /* Wait for V[jblk] DMA + ensure all simdgroups finished reading sK[jblk]. */
         if (full_kv && sgid == 0) {
             tc::simdgroup_event::wait(1, &ev_v);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        /* ----- O_acc += P @ V ----- */
+        /* ----- Stage 2: Start async DMA of K[jblk+1] into sK while running PV ----- */
+        const uint next_blk = jblk + 1;
+        const bool has_next = (next_blk < last_block);
+        const uint next_col0 = next_blk * FA_BC;
+        const bool next_full = has_next && (next_col0 + FA_BC <= seq_kv);
+        tc::simdgroup_event ev_k;
+        if (has_next) {
+            if (next_full) {
+                if (sgid == 0) {
+                    ev_k.async_copy<half>(sK, D, ushort2(D, FA_BC),
+                                          K + k_base + next_col0 * D, D, ushort2(D, FA_BC));
+                }
+            } else {
+                coop_load_d64_h4(sK, K + k_base, next_col0, seq_kv, tid);
+            }
+        }
+
+        /* ----- O_acc += sP @ sV ----- */
+        #pragma unroll
         for (uint kk = 0; kk < FA_BC; kk += 8) {
             simdgroup_matrix<half, 8, 8> p_frag;
             simdgroup_load(p_frag, sP + sg_row0 * FA_BC + kk, FA_BC);
+            #pragma unroll
             for (uint j = 0; j < FA_TN_O; ++j) {
                 simdgroup_matrix<half, 8, 8> v_frag;
-                simdgroup_load(v_frag, sKV + kk * D + j * 8, D);
+                simdgroup_load(v_frag, sV + kk * D + j * 8, D);
                 simdgroup_multiply_accumulate(O_acc[j], p_frag, v_frag, O_acc[j]);
             }
+        }
+
+        if (next_full && sgid == 0) {
+            tc::simdgroup_event::wait(1, &ev_k);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
