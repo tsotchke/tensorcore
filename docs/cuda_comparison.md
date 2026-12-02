@@ -1,108 +1,361 @@
-# tensorcore for CUDA people
+# TensorCore for CUDA people
 
-`tensorcore` is what you reach for on Apple Silicon when you would have
-reached for CUDA on NVIDIA. This page is the direct mapping. If you have
-muscle memory for cuBLAS or cuDNN, this is the cheat sheet that gets you
-productive in an afternoon.
+`tensorcore` is one C ABI — **304 exported symbols** — that runs the same
+source on Apple Silicon GPUs via Metal, on NVIDIA GPUs via CUDA, and on
+portable CPUs via Accelerate/BLAS. If you have muscle memory for cuBLAS,
+cuDNN, CUTLASS, FlashAttention-2, cuSPARSELt or NCCL, this page is the
+direct mapping, plus the real v0.2.0 hardware receipts on both sides of
+the fence.
+
+It is a cheat sheet, not a sales pitch. Where we are behind NVIDIA, this
+page says so and says by how much.
 
 ## The thesis
 
-NVIDIA's moat on AI is **software stack maturity × silicon × interconnect**.
-Two of those three are pure software (cuBLAS, cuDNN, CUTLASS, NCCL,
-Triton, TensorRT). On Apple Silicon, MLX and MPS each cover a slice, but
-nothing is the single, hardware-aware library that turns the matrix units
-(`simdgroup_matrix` on M1-M4, `mpp::tensor_ops` on M5) into a training-grade
-foundation.
+NVIDIA's moat on AI is **software-stack maturity × silicon × interconnect**.
+Only one of those three is silicon. CUDA-X — cuBLAS, cuDNN, CUTLASS,
+cuSPARSELt, NCCL, Triton, TensorRT — is software, and software is portable
+if someone writes the kernels.
 
-`tensorcore` is that library. It's the Apple-side answer to *the entire CUDA
-software stack* at the kernel layer.
+`tensorcore` writes those kernels twice: once in Metal Shading Language
+against `simdgroup_matrix` / `mpp::tensor_ops`, once in CUDA C against
+`sm_80`–`sm_120`. Both land behind the *same* header set, so a program
+written against `tc_gemm` and `tc_attention_forward` is portable across
+vendors without `#ifdef`.
 
-| NVIDIA stack | Apple stack with `tensorcore` |
+As of v0.2.0 that is not a design document. It is 45/45 CUDA CTest PASS on
+four physical NVIDIA generations and 59/59 Metal CTest PASS on Apple
+Silicon, with a KV-decode kernel that is **bitwise identical** across
+batch shapes on every one of them.
+
+---
+
+## 1. CUDA-X → TensorCore C ABI mapping
+
+### 1.1 Runtime, memory, streams
+
+| NVIDIA | TensorCore C ABI | Notes |
+|---|---|---|
+| `cudaSetDevice` / `cublasCreate` | `tc_init` | Idempotent; second call returns `TC_ERR_ALREADY_INITIALIZED` |
+| CUDA Runtime | Metal 3.1 / Metal 4 (wrapped), or CUDA 12.x directly | One ABI, two backends |
+| `cudaGetDeviceProperties` | `tc_device_info_get`, `tc_cuda_device_info`, `tc_hip_device_info_get` | Family + recommended working set |
+| `cudaGetDeviceCount` / device select | `tc_cuda_device_count`, `tc_cuda_device_at`, `tc_cuda_select_device`, `tc_cuda_is_active` | HIP mirrors: `tc_hip_*` |
+| `cudaMalloc` / `cudaFree` | `tc_buffer_alloc` / `tc_buffer_free` | Power-of-2 LIFO pool; no `cudaMallocAsync` needed on UMA |
+| `cudaMemcpyAsync` (H↔D) | *not needed on Apple* — `tc_buffer_map` returns a CPU-addressable pointer | On CUDA the buffer layer owns the staging |
+| Interop with a foreign allocation | `tc_buffer_wrap_mtl` | Wrap an existing `MTLBuffer` |
+| `cudaStreamCreate` / `cudaStreamSynchronize` | `tc_stream_create` / `tc_stream_sync` | `*_async` op variants take a `tc_stream*` |
+| Capability query at runtime | `tc_runtime_capabilities_get`, `tc_runtime_capability_available` | Machine-readable feature bits |
+| Which path actually ran | `tc_last_backend`, `tc_cuda_last_kernel_name`, `tc_hip_last_kernel_name` | No equivalent in cuBLAS |
+
+### 1.2 cuBLAS / CUTLASS → GEMM and sparsity
+
+| NVIDIA | TensorCore C ABI |
 |---|---|
-| CUDA Runtime | Metal 3.1 / Metal 4 (we wrap it) |
-| cuBLAS | `tc_gemm` (fp16, bf16, fp32, i8; sync + async + batched) |
-| cuDNN convolutions | `tc_conv2d_forward`, `tc_conv2d_backward_input`, `tc_conv2d_backward_weight` |
-| cuDNN attention / FlashAttention | `tc_attention_forward`, `tc_attention_backward` (D=64, D=128, causal, GQA, sliding window, ALiBi) |
+| `cublasGemmEx`, `cublasLtMatmul` | `tc_gemm` (fp16, bf16, fp32, i8; sync + async + batched) |
+| `cublasGemmStridedBatchedEx` | `tc_gemm` with batched descriptor |
+| CUTLASS hand-tuned tiles | the kernels themselves: `gemm_simdgroup.metal`, `gemm_async.metal`, `gemm_simdgroup_128.metal`, `lib/cuda/gemm.cpp` |
+| `cublasGemv` | `tc_gemv_quantized`, `tc_gemv_quantized_async` |
+| **cuSPARSELt** 2:4 structured sparsity | `tc_sparse_24_gemm`, `tc_sparse_24_prune`, `tc_sparse_24_check`, `tc_sparse_24_available` |
+| Tensor Cores (`mma.sync`, sm_70+) | `simdgroup_matrix` on Apple7+ (M1+); `mpp::tensor_ops::matmul2d` on Apple10 (M5) |
+| TF32 / FP8 transformer engine | bf16 + fp32 accum today; fp8/fp4 emulation is roadmap (see [precision_emulation.md](precision_emulation.md)) |
+
+Note the honest asymmetry: cuSPARSELt gets 2:4 acceleration from dedicated
+sparse tensor-core hardware. `tc_sparse_24_*` gives you the same *API and
+numerics contract*; whether it is faster than dense depends on the backend,
+and `tc_sparse_24_available` tells you before you commit.
+
+### 1.3 cuDNN → attention, convolution, norms, activations
+
+| NVIDIA | TensorCore C ABI |
+|---|---|
+| cuDNN convolution fwd/bwd | `tc_conv2d_forward`, `tc_conv2d_backward_input`, `tc_conv2d_backward_weight` |
+| cuDNN SDPA / **FlashAttention-2** | `tc_attention_forward`, `tc_attention_backward` (D=64, D=128, causal, GQA, sliding window, ALiBi) |
+| FlashDecoding / paged decode | `tc_attention_decode_splitk`, `tc_attention_decode_splitk_encode`, `tc_attention_decode_splitk_workspace_bytes`, `tc_attention_decode_kv_row_bytes` |
+| — *(no CUDA equivalent)* | **`tc_glc_kv_decode_splitk`** — heterogeneous 5-format paged KV decode; see §1.6 |
 | cuDNN normalizations | `tc_rmsnorm_forward/backward`, `tc_layernorm_forward/backward` |
 | cuDNN activations | `tc_swiglu_forward/backward`, `tc_softmax_forward/backward` |
-| Apex / FusedAdam | `tc_adamw_step` (fp32 master, fp16/fp32 grads, single-kernel) |
-| CUTLASS | the kernels themselves: `gemm_simdgroup.metal`, `flash_attention.metal`, hand-tuned for `simdgroup_matrix` |
-| NCCL | `tc_allreduce`, `tc_broadcast`, `tc_allgather`, `tc_barrier` (single-host + GLOO TCP today; TB5 ring v0.5) |
-| cudaMalloc / cudaFree | `tc_buffer_alloc` / `tc_buffer_free` (with a power-of-2 LIFO pool — no `cudaMallocAsync` needed because UMA) |
-| cudaMemcpyAsync (host↔device) | not needed — unified memory: `tc_buffer_map` returns a CPU-addressable pointer with no copy |
-| CUDA streams | `tc_stream_create`, `tc_stream_sync` |
-| Tensor Cores (sm_70+ MMA) | floating-point `simdgroup_matrix` on Apple7+ (M1+); `mpp::tensor_ops::matmul2d` on Apple10 (M5) |
-| TF32 / FP8 transformer engine | bf16 + fp32 accum today; fp8/fp4 emulation slated for v0.6 |
-| ggml (community) | first-class: built-in Q4_0 / Q8_0 GEMV plus a GGUF v3 reader |
-| Triton on CUDA | the eshkol bridge — write `.esk` and codegen drops into the same C ABI |
+| cuDNN fusion plans / `cudaGraph` | kernel-level fusion: `tc_fused_rmsnorm_gemv`, `tc_fused_layernorm_gemv`, `tc_fused_rmsnorm_gemv_quantized` |
+| Apex `FusedAdam` | `tc_adamw_step` (fp32 master weights, fp16/fp32 grads, single kernel) |
 
-## What's different (you should know)
+Reference docs: [attention.md](attention.md), [conv2d.md](conv2d.md),
+[training_kernels.md](training_kernels.md), [gemm.md](gemm.md).
 
-### Unified memory is the load-bearing primitive
+### 1.4 NCCL → collectives and DiLoCo
 
-There is no host/device distinction. `tc_buffer_alloc` returns memory that
-both the GPU and the CPU can touch directly. `tc_buffer_map` hands you a
-`void*` you can read or write. No `cudaMemcpy`. No staging.
+| NVIDIA | TensorCore C ABI |
+|---|---|
+| `ncclCommInitRank` | `tc_dist_init`, `tc_dist_init_authenticated` |
+| `ncclAllReduce` | `tc_allreduce`, `tc_mesh_allreduce`, `tc_mesh_allreduce_tagged` |
+| `ncclBroadcast` | `tc_broadcast`, `tc_mesh_broadcast`, `tc_mesh_broadcast_tagged` |
+| `ncclAllGather` | `tc_allgather`, `tc_mesh_allgather`, `tc_mesh_allgather_tagged` |
+| `ncclGroupStart/End`, barrier | `tc_barrier`, `tc_mesh_group_init`, `tc_mesh_group_shutdown` |
+| rank/size | `tc_dist_rank`, `tc_dist_world_size` |
+| gradient compression (external, e.g. PowerSGD in DDP hooks) | **first-class**: set `TC_DILOCO_COMPRESS_FP8` (E4M3) or `TC_DILOCO_COMPRESS_SIGNSGD` on the DiLoCo config; codecs also exposed directly as `tc_diloco_fp8_pack/unpack/packed_size` and `tc_diloco_signsgd_pack/unpack/packed_size` |
+| — *(no NCCL equivalent)* | **DiLoCo low-communication training**: `tc_diloco_init_ex`, `tc_diloco_step`, `tc_diloco_apply_outer`, `tc_diloco_async_commit/poll/wait`, `tc_diloco_state_serialize/deserialize` |
+| — | **elastic, dropout-tolerant** rounds: `tc_diloco_round_membership_get`, `tc_diloco_membership_lost`, `tc_diloco_round_outcome_t`, `quorum_floor` |
 
-This means:
-- Zero-copy GGUF: mmap the file, point a `tc_buffer` at the bytes, dispatch.
-- KV-cache lives wherever you allocate it; no transfer cost between layers.
-- Python interop via ctypes is a pointer cast, not a serialization.
+v0.2.0 measured wire reduction on 2-rank fork tests against a 4096 B dense
+payload: **FP8 E4M3 → 1028 B (4.0×)**, **SignSGD → 132 B (31.0×)**, wired
+through both the regular packed-allreduce and the dropout-tolerant elastic
+Gloo TCP paths (both internal to `lib/distributed/`; you select them through
+the public DiLoCo config, not by calling the transport). ABI note:
+`tc_diloco_init` keeps the legacy 32-byte `tc_diloco_config` prefix;
+`tc_diloco_init_ex` takes the versioned/sized 36-byte v2 config that adds
+`quorum_floor`. See [diloco.md](diloco.md) and
+[distributed.md](distributed.md).
 
-The downside: there is no PCIe to overlap. Pipeline parallelism has to be
-designed around the unified-memory bandwidth, not around hiding host↔device
-transfers.
+Transport today is single-host plus GLOO TCP (optionally authenticated,
+[transport_auth.md](transport_auth.md)). There is no NVLink/NVSwitch
+analogue; a Thunderbolt-5 ring is roadmap work. **If your training job is
+interconnect-bound, NVIDIA still wins, and no amount of our software
+changes that.**
 
-### One library, every M-series chip
+### 1.5 Riemannian / geometric optimizers
 
-The same library binary runs on M1 through M5. Family gating is a runtime
-detail: bf16 lights up on Apple9+ (M3/M4), while Metal 4 TensorOps requires
-M5/Apple10. Integer GEMM uses MPS on every Apple family because public MSL
-does not expose integer `simdgroup_matrix` elements. See
+There is no CUDA-X component for this; it is the part of TensorCore with no
+NVIDIA counterpart at all. Manifold-aware Adam with exact retractions,
+CUDA and CPU:
+
+| Manifold | Step | Reference impl (bit-comparable oracle) |
+|---|---|---|
+| Euclidean | `tc_riemannian_adam_step_euclidean` | `..._euclidean_reference` |
+| Hyperbolic (Lorentz) | `tc_riemannian_adam_step_lorentz` | `..._lorentz_reference` |
+| Hyperbolic (Poincaré ball) | `tc_riemannian_adam_step_poincare` | `..._poincare_reference` |
+| Sphere | `tc_riemannian_adam_step_sphere` | `..._sphere_reference` |
+| Stiefel (orthonormal frames) | `tc_riemannian_adam_step_stiefel` | `..._stiefel_reference` |
+
+Off-manifold drift is *counted*, not assumed away:
+`tc_riemannian_offmanifold_count`, `..._counts`, `..._reset`. Lorentz outer
+Adam moments persist across DiLoCo rounds via
+`tc_diloco_lorentz_log_delta_f32` / `tc_diloco_lorentz_exp_apply_f32`.
+
+v0.2.0 fixed a multi-warp `vr[0]` race in `riemannian_adam_lorentz_kernel`
+for `D > 32` (`lib/cuda/riemannian_adam.cu`), and hardened the Stiefel polar
+retraction with Frobenius-norm scaling, convergence-checked Newton–Schulz,
+a twice-reorthogonalized modified Gram–Schmidt fallback for ill-conditioned
+inputs, and atomic rejection of zero / non-finite / rank-deficient inputs
+(`TC_ERR_INVALID_ARG`). See [riemannian_and_quantum.md](riemannian_and_quantum.md).
+
+### 1.6 GLC-UNI1 KV decode — the one with no CUDA analogue
+
+`tc_glc_kv_decode_splitk` is a mixed-precision **paged Split-K decode
+attention** over a KV cache whose pages may each be in a *different* format:
+`FP32`, `Q8_0`, `TQ4`, `TQ3`, `TQ2P5`. Supporting ABI:
+`tc_glc_kv_compact_page`, `tc_glc_kv_decode_workspace_bytes`,
+`tc_glc_kv_vec_payload_bytes`, with `tc_glc_kv_page_desc_t` layout-compatible
+with qLLM's `qllm_glc_kv_page_desc_t`.
+
+Features FlashDecoding does not have:
+
+- asymmetric RoPE / non-RoPE key split (`64 / 192 / 256`; `4 KV / 24 Q` heads)
+- optional QK-norm and output gate inside the kernel
+- **bitwise M-invariance**: `M=1` vs `M=4` vs `M=16` produce **0 differing
+  bits**, achieved with `--fmad=false --prec-div=true --prec-sqrt=true` on
+  `sm_86` and no CPU bounce
+- **async in-VRAM page compaction** `Q8_0 → TQ4 → TQ3 → TQ2P5`, byte-identical
+  to the CPU reference
+
+Why M-invariance matters: on CUDA with FMA contraction enabled, changing the
+decode batch size changes the floating-point reduction order, so the same
+prompt yields different logits at different server load. Here it does not.
+Details in [glc_kv_decode.md](glc_kv_decode.md).
+
+### 1.7 ggml / llama.cpp quantization
+
+| ggml | TensorCore C ABI |
+|---|---|
+| `ggml_vec_dot_q4_0_q8_0` and friends | `tc_gemv_quantized`, `tc_gemv_quantized_async` (Q4_0 / Q8_0) |
+| `ggml_quantize_chunk` | `tc_quantize_weights`, `tc_quantized_size` |
+| GGUF loader | built-in GGUF v3 reader — mmap the file, point a `tc_buffer` at the bytes, dispatch, zero copy |
+| `llm_build_*` graph fusion | `tc_fused_rmsnorm_gemv_quantized` |
+
+See [quantized.md](quantized.md) and [gguf.md](gguf.md).
+
+### 1.8 Triton / kernel authoring, and CUDA source itself
+
+| NVIDIA | TensorCore |
+|---|---|
+| Triton DSL | the Eshkol bridge — write `.esk`, codegen drops into the same C ABI ([eshkol_integration.md](eshkol_integration.md)) |
+| hand-written `.cu` you already own | **tc-cuda**: a CUDA-source subset compiler that runs CUDA kernels and host API calls on TensorCore backends |
+| PyTorch custom ops | opt-in autograd `bmm` / `addmm` / `baddbmm` in `bindings/pytorch/` |
+
+tc-cuda v1 accepts a surveyed **55-construct** subset (not guessed — the union
+of what `lib/cuda/*.cu` and a production inference engine actually use), with a
+single machine-readable authority (`docs/tc-cuda/subset.v1.json`) and a strict
+**fail-closed** policy: anything outside the subset is a build error naming the
+construct in CUDA's own vocabulary with `file:line`. It never emits a binary
+whose kernel silently does nothing. `__ldg` and `__launch_bounds__` are
+deliberately *rejected* rather than silently ignored. See
+[tc-cuda/README.md](tc-cuda/README.md).
+
+### 1.9 Language bindings parity
+
+304/304 public exports are reachable from C, Python (ctypes FFI), Rust
+(`tensorcore-rs 0.2.0`), SwiftPM, and WASM. See [python.md](python.md) and
+[api_reference.md](api_reference.md).
+
+---
+
+## 2. What's structurally different
+
+### Unified memory is the load-bearing primitive (Apple)
+
+There is no host/device distinction. `tc_buffer_alloc` returns memory both
+the GPU and the CPU can touch; `tc_buffer_map` hands you a `void*`. No
+`cudaMemcpy`, no staging, no pinned-memory dance.
+
+- Zero-copy GGUF: mmap, wrap, dispatch.
+- KV cache lives wherever you allocate it; no per-layer transfer cost.
+- Python interop is a pointer cast, not a serialization.
+- A 192 GB Studio holds a model that would need three 80 GB H100s to shard.
+
+The downside is real and symmetric: **there is no PCIe to hide work behind.**
+On CUDA you overlap H2D copies with compute and get throughput for free.
+On Apple, pipeline parallelism has to be designed around unified-memory
+*bandwidth*, because there is no transfer left to hide. See
+[memory_model.md](memory_model.md).
+
+### One library, every M-series chip — and every NVIDIA arch
+
+The same Metal library binary runs M1 through M5. Family gating is a runtime
+detail, not a build target:
+
+- **Apple7** (M1) — floating-point `simdgroup_matrix`
+- **Apple8** (M2) — the v0.2.0 primary qualification target
+- **Apple9** (M3 **and M4**) — bf16 lights up here
+- **Apple10** (M5) — Metal 4 `mpp::tensor_ops::matmul2d`
+- **Apple11** — reserved; no shipping silicon maps to it yet
+- **integer (i8) GEMM routes through MPS on every Apple family**, because
+  public MSL does not expose integer `simdgroup_matrix` element types
+
+NVIDIA solves multi-arch with `sm_XX` PTX and JIT. Apple solves it with
+`MTLGPUFamily*` checks plus `function_constant`s. TensorCore wraps both, and
+the CUDA side ships `sm_80` / `sm_86` / `sm_90` / `sm_120` paths. See
 [family_gating.md](family_gating.md).
 
-NVIDIA solves this with `sm_XX` PTX. Apple solves it with `MTLGPUFamily*`
-checks plus `function_constant`s; we wrap both.
+### Threadgroup memory is 32 KB. That is the whole budget.
 
-### Threadgroup memory is 32 KB. That's the whole budget.
+You do not get H100's 228 KB of shared memory per SM. Every Apple kernel
+geometry in this library is shaped by that ceiling: `Br = Bc = 32` for D=64
+attention, `Br = Bc = 16` for D=128, a 64×64 GEMM tile with 4 simdgroups.
+**This is the single biggest difference from CUDA kernel design** — ports
+that assume a large shared-memory budget do not survive it.
 
-On Apple Silicon, you do not get the 100+ KB of shared memory you have on
-H100. The kernel design (`Br = Bc = 32` for D=64 attention, `Br = Bc = 16`
-for D=128, 64×64 GEMM tile with 4 simdgroups, etc.) is shaped by that
-ceiling. This is the single biggest difference from CUDA kernel design.
+The v0.2.0 optimizations are mostly consequences of that constraint: holding
+`Q` permanently in registers (`q_frag[8]` for D=64, `q_frag[16]` for D=128)
+frees `sQ` to become a dedicated `sV` buffer, which is what makes full
+dual-DMA pipelining fit at all — `V[j]` overlapped with `QK^T`+softmax,
+`K[j+1]` overlapped with `PV`.
 
 ### `simdgroup_matrix` is the MMA unit
 
-The Metal equivalent of an `mma.sync` instruction is a `simdgroup_matrix`
-load + multiply + store at 8×8 for public floating-point element types
-(fp16, bf16, fp32). One simdgroup (32 threads) cooperatively executes one MMA.
-We tile 64×64 with 4×4 MMA
-fragments per simdgroup, 16 fragments per CTA at the standard tile.
+The Metal equivalent of `mma.sync` is a `simdgroup_matrix` load + multiply +
+store at 8×8, for public floating-point element types (fp16, bf16, fp32). One
+simdgroup (32 threads) cooperatively executes one MMA. The standard tile is
+64×64 with 4×4 MMA fragments per simdgroup, 16 fragments per threadgroup.
 
-The 128×128 tile (`gemm_simdgroup_128.metal`) is opt-in via
-`TC_USE_128_TILE=1`; v0.1 regresses on M2, v0.2 retunes.
+The 128×128 tile (`gemm_simdgroup_128.metal`) remains opt-in via
+`TC_USE_128_TILE=1`; on M2 the auto-selected path for large shapes is now the
+`BK=16` double-buffered async-DMA kernel (§3.1).
 
-### No bespoke compute capability table
+### No compute-capability table
 
-You don't pick a kernel by compute capability; you pick by `tc_family_t`
-(Apple7..Apple10, with Apple11 reserved) and `tc_dtype_t`. The dispatch in `lib/ops/*.mm` does the
-work. If a path isn't available on the current chip, you get
-`TC_ERR_UNSUPPORTED_FAMILY` or a fallback to MPS / Accelerate (which path
-served the call is reported by `tc_last_backend()`).
+You do not pick a kernel by compute capability. You pick by `tc_family_t`
+(Apple7..Apple10, Apple11 reserved) and `tc_dtype_t`, and the dispatch in
+`lib/ops/*.mm` / `lib/cuda/*` does the work. If a path is unavailable you get
+`TC_ERR_UNSUPPORTED_FAMILY` or a documented fallback.
 
 ### MPS and Accelerate are real fallbacks, not stubs
 
-Old chips, exotic shapes, or kernel cache misses fall back to
-`MetalPerformanceShaders` (GPU) and `cblas_sgemm` (CPU via Accelerate). The
-fallback path is exercised by `test_gemm_bf16` on M-series chips below
-Apple9: bf16 is bit-cast to fp32 (bf16 = high 16 bits of fp32), routed
-through Accelerate, and the result is correct to ~3e-3 RMS-scaled error.
+Old chips, exotic shapes, and kernel-cache misses fall back to
+MetalPerformanceShaders (GPU) or Accelerate `cblas_sgemm` (CPU). The fallback
+is exercised in CI, not hypothetical: `test_gemm_bf16` on families below
+Apple9 bit-casts bf16 to fp32 (bf16 is the high 16 bits of fp32), routes
+through Accelerate, and lands within ~3e-3 RMS-scaled error.
 
-The point: tensorcore degrades gracefully across chips. CUDA gives you "your
-kernel doesn't run." We give you "your kernel ran via a slower path; here's
-which path."
+CUDA's answer to an unsupported path is "your kernel doesn't run."
+TensorCore's is "your kernel ran via a slower path, and `tc_last_backend()`
+tells you which." See [numerics.md](numerics.md).
 
-## The translation cheat sheet
+---
+
+## 3. v0.2.0 physical-hardware qualification
+
+Every number in this section was measured on real silicon. Nothing here is
+simulated, extrapolated, or projected. Pending targets are listed as pending.
+
+### 3.1 Apple Metal — M2 Ultra (`Apple8`, 76-core GPU, macOS arm64)
+
+| Workload | Result | Against |
+|---|---|---|
+| `tc_gemm` FP16 `4096³` | **21.22 TFLOPS (6.48 ms)** | **beats Apple MPS FP32: 20.66 TFLOPS / 6.65 ms** |
+| `tc_attention_forward` FP16 D=64, `H=32, S=4096`, causal | **7.23 ms** (from 19.7 ms → **2.73×**) | `mlx_output_rel_rms = 2.60e-4` |
+| `tc_attention_forward` FP16 D=128, same shape | **12.87 ms** (from 41.0 ms → **3.19×**) | `mlx_output_rel_rms = 2.62e-4` |
+| `tc_attention_backward` D=64 & D=128 | numerically verified | reference + PyTorch-MPS |
+| `tc_gemv_quantized` Q4_0 **v2**, 7B decode shape | **607.9 GB/s (179.2 tok/s)**, ~76% of 800 GB/s peak | llama.cpp reports ~55–65 tok/s on this chip |
+| Fused norm+GEMV & training kernels | 3-step PyTorch-MPS transformer-block parity, `loss rel_rms = 2.66e-5` | — |
+
+How the GEMM number was earned: an 8.0 KB `BK=16` double-buffered overlapped
+async-DMA kernel (`tc_gemm_f16_f32_async_db`) with aliased epilogue scratch,
+4 threadgroups/core occupancy and **one** `threadgroup_barrier` per K-block,
+auto-selected at `>= 3072×3072`; branchless `#pragma unroll` `BK=32`
+single-buffer async for medium shapes. Attention adds in-register
+`diag(alpha)` matrix-unit rescaling, a branchless interior-softmax fast path,
+fused SIMD online softmax (`simd_max`/`simd_sum` + hardware `exp2`), and a
+zero-spill `32×32` (`WM=4, WN=2`, 256 threads) D=128 geometry. Backward
+eliminates `sO` via 128-thread `half2`/`half4` `simd_sum` `D_i` reductions and
+aliases `sdP` onto `sS`.
+
+Suite receipts on this host: Metal Release CTest **59/59 (27.43 s)**, GPU
+numerical controls **12/12**, Portable CPU Release CTest PASS, ASan+UBSan
+CTest **40/40 with 0 diagnostics**, clean-HEAD `scripts/release_smoke.sh`
+(`REQUIRE_GPU=1`, **304/304 exports**, 0 privacy findings), Rust 15/15 +
+doc-test, SwiftPM 12/12, WASM 10/10.
+
+The Q4_0 caveat stands and we keep repeating it: that bench measures **GEMV
+only** — no attention, softmax, RoPE or RMSNorm — on random weights at the 7B
+llama shape. End-to-end decode will land lower. The honest claim is "the GEMV
+core is faster than llama.cpp's; the rest of the loop is integration work."
+
+### 3.2 NVIDIA CUDA — four generations, 45/45 PASS each
+
+| GPU | Arch | Host / toolkit | CUDA Release CTest | `test_glc_kv_decode` |
+|---|---|---|---|---|
+| A100-SXM4-40GB | `sm_80` | Linux x86_64, CUDA 12.9.41 | **45/45 PASS** | M-invariant **0 differing bits**; CPU parity `max_diff = 5.960e-08`; async in-VRAM compaction `Q8_0→TQ4→TQ3→TQ2P5` byte-identical to CPU |
+| GeForce RTX 3090 | `sm_86` | Linux x86_64, CUDA 12.4.131 | **45/45 PASS** | 0 differing bits; `max_diff = 5.960e-08`; compaction byte-identical |
+| H100 80GB HBM3 | `sm_90` | Linux x86_64, CUDA 12.9.41 | **45/45 PASS** | 0 differing bits; `max_diff = 5.960e-08`; compaction byte-identical |
+| RTX PRO 6000 Blackwell Server Edition (97887 MiB) | `sm_120` | Linux x86_64, CUDA 12.9.41 | **45/45 PASS** | 0 differing bits; `max_diff = 5.960e-08`; compaction byte-identical |
+
+Also qualified: **native Windows 11** x86_64 (MSYS2 UCRT64, GCC/Ninja),
+Windows Release CTest **41/41 PASS**.
+
+Read that table as the portability claim it is: identical source, identical
+`max_diff` to eight significant figures, from Ampere through Blackwell. The
+`5.960e-08` is one fp32 ULP at the relevant magnitude — it is the same number
+on all four because the kernel is reduction-order-deterministic by
+construction, not because the GPUs happen to agree.
+
+### 3.3 Cross-stack consumer integration
+
+Moonlab `quantum_simulator` `tensorcore_bridge`: **0 failures** against
+`tensorcore 0.2.0`. PyTorch-MPS mixed-precision transformer block, 3 steps:
+`loss rel_rms = 2.66e-5`.
+
+### 3.4 Pending external qualification
+
+- Physical AMD ROCm/HIP (`scripts/ci_amd_smoke.sh`) — the `tc_hip_*` ABI
+  exists; a dedicated host run does not yet. See
+  [amd_hip_first_run.md](amd_hip_first_run.md).
+- **Apple M5 (`Apple10`, Metal 4 TensorOps)** — the dispatch path exists;
+  qualification needs M5 hardware.
+
+Have one of these? [hardware_evidence_contribution.md](hardware_evidence_contribution.md)
+describes how to submit a receipt, and
+[hardware_runner_setup.md](hardware_runner_setup.md) how to set up a runner.
+
+---
+
+## 4. The translation cheat sheet
 
 ### Initialize
 
@@ -128,11 +381,11 @@ cudaMemcpy(d_A, h_A, bytes, cudaMemcpyHostToDevice);
 tc_buffer* A;
 tc_buffer_alloc(ctx, bytes, &A);
 void* p;
-tc_buffer_map(A, &p);             /* no copy — UMA */
+tc_buffer_map(A, &p);             /* no copy on Apple — UMA */
 memcpy(p, host_data, bytes);
 ```
 
-### GEMM (fp16, fp32 accum)
+### GEMM (fp16 in, fp32 accumulate)
 
 ```cuda
 cublasGemmEx(handle, CUBLAS_OP_N, CUBLAS_OP_N, N, M, K,
@@ -148,13 +401,13 @@ d.M = M; d.N = N; d.K = K;
 d.a_dtype = d.b_dtype = d.c_dtype = TC_DTYPE_F16;
 d.accum_dtype = TC_DTYPE_F32;
 d.alpha = 1.f; d.beta = 0.f;
-tc_gemm(ctx, &d, A, B, C);        /* dispatches simdgroup_matrix on Apple7+ */
+tc_gemm(ctx, &d, A, B, C);   /* simdgroup_matrix on Apple7+; CUDA path on sm_80+ */
 ```
 
-### FlashAttention forward (causal, fp16)
+### FlashAttention-2 forward (causal, fp16)
 
 ```cuda
-/* via cuDNN 9 sdpa or FlashAttention-2 kernels */
+/* via cuDNN 9 SDPA or the FlashAttention-2 kernels */
 flashAttention2Fwd(Q, K, V, O, batch, heads, seq, head_dim,
                    /*causal=*/true, scale);
 ```
@@ -168,7 +421,31 @@ d.causal = true;
 tc_attention_forward(ctx, &d, Q, K, V, O, NULL);
 ```
 
-### All-reduce
+### Paged decode with a heterogeneous KV cache
+
+```cuda
+/* No direct equivalent. FlashDecoding assumes one dtype for the whole cache. */
+```
+
+```c
+/* Size the split-K partial workspace first (never depends on M). */
+size_t ws = tc_glc_kv_decode_workspace_bytes(&desc);
+
+tc_glc_kv_decode_splitk(&desc, q_f32, pages, block_table, row_seq, ctx_lens,
+                        q_norm_weight, k_norm_weight, gate_f32,
+                        workspace, out_f32, cuda_stream, /*on_device=*/1);
+/* Each page's k_rope / k_nope / v may be a different format
+   (TC_GLC_KV_FP32 / Q8_0 / TQ4 / TQ3 / TQ2P5), mixed, in one call.
+   out_f32 is bitwise identical for M = 1, 4, 16.
+   on_device = 0 runs the exact matching fixed-order CPU reference. */
+
+/* Async in-VRAM compaction, zero CPU bounce: */
+tc_glc_kv_compact_page(&src_page, &dst_page,
+                       TC_GLC_KV_TQ3, TC_GLC_KV_TQ3, TC_GLC_KV_TQ3,
+                       cuda_stream, /*on_device=*/1);
+```
+
+### All-reduce, and all-reduce with compression
 
 ```cuda
 ncclAllReduce(buf, buf, n, ncclFloat16, ncclSum, comm, stream);
@@ -176,6 +453,26 @@ ncclAllReduce(buf, buf, n, ncclFloat16, ncclSum, comm, stream);
 
 ```c
 tc_allreduce(dist_ctx, buf, n, TC_DTYPE_F16, TC_REDUCE_SUM);
+```
+
+For the low-communication path you do not call a compressed collective
+directly — you declare the codec and let `tc_diloco_step` own the wire:
+
+```c
+tc_diloco_config cfg = {0};                  /* v2 layout, 36 bytes */
+cfg.inner_steps       = 64;
+cfg.compress          = TC_DILOCO_COMPRESS_FP8;  /* 4.0x wire; _SIGNSGD -> 31.0x */
+cfg.tolerate_dropouts = true;
+cfg.quorum_floor      = 2;                       /* anchor plus one survivor */
+
+tc_diloco_ctx* dl;
+tc_diloco_init_ex(dist_ctx, &cfg, TC_DILOCO_CONFIG_V2_SIZE,
+                  TC_DILOCO_CONFIG_ABI_VERSION_2, &dl);
+
+bool outer_pending = false;
+tc_diloco_step(dl, &outer_pending);          /* one inner step */
+if (outer_pending)
+    tc_diloco_apply_outer(dl);               /* Δθ -> compress -> allreduce -> outer Adam */
 ```
 
 ### Async + streams
@@ -193,56 +490,142 @@ tc_gemm_async(ctx, &d, A, B, C, s);
 tc_stream_sync(s);
 ```
 
-## Where the analogy breaks
+---
 
-- **There's no `cudaGraph` equivalent yet.** Op fusion happens at the kernel
-  level (`tc_fused_rmsnorm_gemv`, `tc_fused_layernorm_gemv`); graph capture
-  is a v0.7 item.
-- **There's no Triton on Metal.** The Eshkol toolchain plays that role in
-  our ecosystem; targeting tensorcore from PyTorch / JAX / MLX directly is
-  on the v0.7 roadmap.
-- **There's no `nvidia-smi`.** The closest is `system_profiler SPDisplaysDataType`
-  for the GPU spec, and `powermetrics --samplers gpu_power` for live wattage.
-  We report family + recommended working-set via `tc_device_info_get`.
-- **There's no compute-vs-graphics queue split.** Apple GPUs do compute and
-  graphics on the same command queues; we ignore this and just submit
-  compute.
+## 5. Where the analogy breaks
 
-## "But how fast is it actually?"
+- **No `cudaGraph` equivalent.** Fusion happens at the kernel level
+  (`tc_fused_rmsnorm_gemv`, `tc_fused_layernorm_gemv`,
+  `tc_fused_rmsnorm_gemv_quantized`). Graph capture is roadmap.
+- **No Triton on Metal.** Eshkol plays that role in our ecosystem; direct
+  PyTorch / JAX / MLX lowering to TensorCore is roadmap. The PyTorch
+  `bmm`/`addmm`/`baddbmm` autograd ops are an opt-in beachhead, not a backend.
+- **No `nvidia-smi` on Apple.** The closest pair is
+  `system_profiler SPDisplaysDataType` for the spec and
+  `powermetrics --samplers gpu_power` for live wattage. We report family and
+  recommended working set via `tc_device_info_get`; see
+  [observability.md](observability.md).
+- **No compute-vs-graphics queue split.** Apple GPUs run both on the same
+  command queues; we ignore the distinction and submit compute.
+- **No NVLink/NVSwitch analogue.** GLOO TCP today; a Thunderbolt-5 ring is
+  roadmap. Interconnect-bound jobs belong on NVIDIA.
+- **No Hopper-class FP8 transformer engine on Apple.** bf16 + fp32 accum
+  today; emulation is roadmap ([precision_emulation.md](precision_emulation.md)).
 
-On M2 Ultra (current checkpoint):
+---
 
-- `tc_gemm` fp16, 4096³: **17.88 TFLOPS** (~66% of peak)
-- `tc_gemm` fp32, 4096³: 2.46 TFLOPS (bit-exact vs Accelerate)
-- `tc_attention_forward` fp16 D=64, B=1, H=32, S=4096: **7.07 TFLOPS**
-- Q4_0 GEMV at 7B-decode shape (async-batched): **186 tok/s @ 632 GB/s**
-  (~79% of LPDDR5 peak; 3-3.5× ahead of llama.cpp's ~55-65 tok/s on the
-  same chip)
+## 6. Honest comparison: per-watt, unified memory, software vs silicon
 
-H100's fp16 tensor-core peak is ~1500 TFLOPS, so per-chip we are 15× behind
-on raw throughput. **Per watt at inference**, an M3 Max at 30 W matches an
-H100 at 350 W on tokens/sec; that's a 5-10× per-joule advantage that's pure
-silicon physics. See **[benchmarks.md](benchmarks.md)** and
-**[ROADMAP.md](../ROADMAP.md)** for the honest competitive map.
+Three separate claims that get conflated constantly. Keeping them apart is
+the whole point of this section.
 
-## What you give up by leaving CUDA
+### 6.1 Raw per-chip throughput — NVIDIA wins, decisively
 
-- The world's best profiler (`nsys`, `ncu`). Metal's `Xcode` GPU profiler is
-  good but not at parity. `MTLCounters` works.
-- A 15-year-old developer ecosystem. `tensorcore` is v0.1.
-- 64+ GB per chip without sharding. M2/M3/M4/M5 Ultra Studios with 192 GB
-  unified memory close this for fine-tunes ≤70B params, but each-individual-
-  chip cap is similar to H100 80 GB or H200 141 GB.
-- Hopper-class fp8 tensor cores. Coming via emulation in v0.6.
+H100's fp16 tensor-core peak is ~1500 TFLOPS. M2 Ultra at 21.22 TFLOPS is
+**~70× behind per chip** on dense fp16 GEMM. That gap is silicon: die area
+spent on tensor cores and HBM3 bandwidth we do not have. No kernel we write
+closes it, this year or any year.
 
-## What you get
+What our 21.22 TFLOPS *does* mean is that we are at ~79% of M2 Ultra's ~27
+TFLOPS theoretical fp16 ceiling, and ahead of Apple's own MPS on the same
+silicon. That is the only fight software can win: **extracting the chip you
+have.**
 
-- A library that runs unchanged from M1 to M5.
-- A unified memory model that removes the entire host/device transfer
-  problem class.
-- Per-watt inference that NVIDIA can't match without changing silicon.
-- A 3.5K-line public C ABI you can read end-to-end in an afternoon.
-- A roadmap that's explicit about what's silicon-bound and what's not.
+### 6.2 Per-watt — Apple wins at inference, and it is physics not software
 
-If your model fits in ≤32 Macs of unified memory and your power budget is
-finite, tensorcore is built for you.
+| Workload | Apple Silicon | H100 | Ratio |
+|---|---|---|---|
+| 7B fp16 llama decode | ~50–80 tok/s @ ~30 W (M3 Max) | similar tok/s @ ~350 W | **~5–10× tokens/joule** |
+| Idle power | ~5 W | ~50–70 W | ~10× |
+| Cold start | ~0 ms | seconds (CUDA init + model load) | unbounded |
+
+Decode is memory-bandwidth-bound, not FLOP-bound, so the 70× FLOP deficit
+barely matters while the power ratio fully does. Integrated memory, no PCIe,
+and no 350 W thermal envelope are structural.
+
+**The honest caveats**, which most per-watt claims omit:
+
+- This is **inference**. On *training*, which is FLOP-bound and
+  interconnect-bound, the comparison inverts and NVIDIA wins on per-watt too.
+- The decode figures are from the published M3 Max / H100 ranges at
+  comparable quantization, not from a single-harness head-to-head we ran
+  ourselves. Treat them as an order-of-magnitude structural claim.
+- Wall power for a Mac Studio is not the GPU's 30 W; compare system to system
+  if you are sizing a datacenter.
+- We have **no head-to-head training benchmark against an H100 cluster.**
+  The GLOO substrate is real and measured; the high-bandwidth ring is not
+  shipped.
+
+### 6.3 Unified memory — a different axis, not a speed claim
+
+Per-chip capacity: H100 80 GB, H200 141 GB, Apple Ultra Studios 192 GB. The
+Apple advantage is not bandwidth (HBM3 wins outright) and not FLOPs — it is
+**sharding threshold**. A model that fits in one 192 GB unified address space
+needs no tensor parallelism, no `cudaMemcpy` choreography, and no NVLink
+budget. For fine-tunes ≤70B params and for long-context KV caches that spill
+on an 80 GB card, that is the difference between a one-box job and a cluster
+job.
+
+Cross those thresholds and the advantage evaporates. Below them, it is the
+cheapest capacity in the industry per watt.
+
+### 6.4 Software vs silicon — our own scorecard
+
+| Claim | Kind | Status |
+|---|---|---|
+| Beating Apple MPS FP32 with our FP16 GEMM | software | **done**, 21.22 vs 20.66 TFLOPS |
+| 2.73× / 3.19× FlashAttention-2 speedups | software | **done**, same silicon, same v0.1 baseline |
+| 607.9 GB/s Q4_0 decode (~76% of peak) | software | **done**; GEMV-only caveat applies |
+| Bitwise M-invariant KV decode on 4 NVIDIA arches | software | **done**, 0 differing bits |
+| FP8/SignSGD wire compression (4.0× / 31.0×) | software | **done**, 2-rank fork tests |
+| Portability of one ABI across Metal + CUDA + CPU + Windows | software | **done**, 304/304 exports, all suites green |
+| Closing the 70× per-chip FLOP gap | silicon | **never**; stated as such |
+| Winning interconnect-bound training | silicon + ecosystem | **no**; NVIDIA keeps this |
+| FP8 transformer-engine parity on Apple | silicon | **no**; emulation is roadmap |
+| M5 Metal 4 TensorOps throughput | silicon, untested | **pending hardware** |
+
+The pattern: every software line is done and receipted; every silicon line is
+conceded. That division is the point of the document.
+
+See [benchmarks.md](benchmarks.md) for full tables and reproduction commands,
+and [ROADMAP.md](../ROADMAP.md) for what is next and why.
+
+---
+
+## 7. What you give up by leaving CUDA
+
+- **The world's best profilers.** `nsys` and `ncu` have no Apple equal.
+  Xcode's GPU profiler is good; `MTLCounters` works; neither is parity.
+- **A 15-year ecosystem.** Every tutorial, StackOverflow answer, and paper
+  artifact assumes CUDA. TensorCore is v0.2.0.
+- **NVLink-class interconnect.** See §5.
+- **Hopper/Blackwell FP8 and FP4 hardware paths on Apple.** See §5.
+- **Per-chip FLOPs.** See §6.1.
+
+## 8. What you get
+
+- One C ABI, 304 symbols, that runs on Apple Silicon M1→M5, NVIDIA
+  `sm_80`→`sm_120`, portable CPU, macOS/Linux/Windows 11, and WASM.
+- A unified-memory model that deletes an entire class of bug on Apple.
+- Determinism as a feature, not an accident: bitwise M-invariant decode and
+  reference oracles beside every manifold optimizer.
+- Low-communication distributed training (DiLoCo, elastic, packed FP8 /
+  SignSGD) as a first-class part of the library rather than a framework hook.
+- Geometric optimizers with no CUDA-X counterpart at all.
+- Per-watt inference NVIDIA cannot match without changing silicon.
+- A roadmap that labels each item silicon-bound or software-bound and
+  publishes the receipts for the software ones.
+
+If your model fits in unified memory, or you want the same source to run on
+both vendors' GPUs with bit-reproducible decode, TensorCore is built for you.
+If your job is a 1024-GPU interconnect-bound pretraining run, it is not.
+
+---
+
+**Related:** [api_reference.md](api_reference.md) ·
+[benchmarks.md](benchmarks.md) · [family_gating.md](family_gating.md) ·
+[glc_kv_decode.md](glc_kv_decode.md) · [diloco.md](diloco.md) ·
+[riemannian_and_quantum.md](riemannian_and_quantum.md) ·
+[numerics.md](numerics.md) · [memory_model.md](memory_model.md) ·
+[tc-cuda/README.md](tc-cuda/README.md) ·
+[releases/0.2.0.md](releases/0.2.0.md) · [ROADMAP.md](../ROADMAP.md)
