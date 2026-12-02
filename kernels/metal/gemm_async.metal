@@ -207,120 +207,158 @@ kernel void tc_gemm_f16_f32_async(
     const uint sg_row = sgid / AWN;
     const uint sg_col = sgid % AWN;
     const uint tid = sgid * 32 + slid;
-    (void)tid;
 
     threadgroup half sA[ABM * ABK];
     threadgroup half sB[ABK * ABN];
 
     simdgroup_matrix<float, 8, 8> acc[ATM][ATN];
+    #pragma unroll
     for (uint i = 0; i < ATM; ++i)
+        #pragma unroll
         for (uint j = 0; j < ATN; ++j)
             acc[i][j] = simdgroup_matrix<float, 8, 8>(0.0f);
 
     const bool full_tile_m = (baseRow + ABM <= M);
     const bool full_tile_n = (baseCol + ABN <= N);
+    const uint sg_r0 = sg_row * (ATM * 8);
+    const uint sg_c0 = sg_col * (ATN * 8);
 
-    for (uint kBlock = 0; kBlock < K; kBlock += ABK) {
-        const bool full_k = (kBlock + ABK <= K);
-        const bool full_a = (full_tile_m && full_k);
-        const bool full_b = (full_tile_n && full_k);
-
-        /* Issue async DMAs from ONE simdgroup. */
-        if (sgid == 0) {
-            tc::simdgroup_event ev[2];
-            if (full_a) {
-                ev[0].async_copy<half>(
-                    sA, /*dst_ld=*/ABK, ushort2(ABK, ABM),
-                    A + baseRow * lda + kBlock, /*src_ld=*/lda, ushort2(ABK, ABM));
+    if (full_tile_m && full_tile_n && (K & (ABK - 1)) == 0) {
+        /* Branchless interior fast path (covers 100% of aligned tiles). */
+        device const half* a_ptr = A + baseRow * lda;
+        device const half* b_ptr = B + baseCol;
+        for (uint kBlock = 0; kBlock < K; kBlock += ABK) {
+            if (sgid == 0) {
+                tc::simdgroup_event ev[2];
+                ev[0].async_copy<half>(sA, ABK, ushort2(ABK, ABM),
+                                       a_ptr + kBlock, lda, ushort2(ABK, ABM));
+                ev[1].async_copy<half>(sB, ABN, ushort2(ABN, ABK),
+                                       b_ptr + kBlock * ldb, ldb, ushort2(ABN, ABK));
+                tc::simdgroup_event::wait(2, ev);
             }
-            if (full_b) {
-                ev[1].async_copy<half>(
-                    sB, /*dst_ld=*/ABN, ushort2(ABN, ABK),
-                    B + kBlock * ldb + baseCol, /*src_ld=*/ldb, ushort2(ABN, ABK));
-            }
-            tc::simdgroup_event::wait((full_a && full_b) ? 2 : (full_a || full_b) ? 1 : 0,
-                                       ev);
-        }
-
-        /* Boundary tiles: fall back to sync scalar load. */
-        if (!full_a || !full_b) {
-            for (uint idx = tid; idx < ABM * ABK; idx += ATHREADS) {
-                const uint row = idx / ABK;
-                const uint col = idx % ABK;
-                const uint gr = baseRow + row;
-                const uint gc = kBlock + col;
-                sA[row * ABK + col] = (gr < M && gc < K) ? A[gr * lda + gc] : half(0);
-            }
-            for (uint idx = tid; idx < ABK * ABN; idx += ATHREADS) {
-                const uint row = idx / ABN;
-                const uint col = idx % ABN;
-                const uint gr = kBlock + row;
-                const uint gc = baseCol + col;
-                sB[row * ABN + col] = (gr < K && gc < N) ? B[gr * ldb + gc] : half(0);
-            }
-        }
-
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        /* Compute. */
-        for (uint kk = 0; kk < ABK; kk += 8) {
-            simdgroup_matrix<half, 8, 8> a_frag[ATM];
-            simdgroup_matrix<half, 8, 8> b_frag[ATN];
-            for (uint i = 0; i < ATM; ++i) {
-                const uint row = sg_row * (ATM * 8) + i * 8;
-                simdgroup_load(a_frag[i], sA + row * ABK + kk, ABK);
-            }
-            for (uint j = 0; j < ATN; ++j) {
-                const uint col = sg_col * (ATN * 8) + j * 8;
-                simdgroup_load(b_frag[j], sB + kk * ABN + col, ABN);
-            }
-            for (uint i = 0; i < ATM; ++i)
-                for (uint j = 0; j < ATN; ++j)
-                    simdgroup_multiply_accumulate(acc[i][j], a_frag[i], b_frag[j], acc[i][j]);
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-
-    /* Store. */
-    threadgroup float scratch[AWM * AWN * 64];
-    threadgroup float* slot = scratch + sgid * 64;
-    for (uint i = 0; i < ATM; ++i) {
-        for (uint j = 0; j < ATN; ++j) {
             threadgroup_barrier(mem_flags::mem_threadgroup);
-            simdgroup_store(acc[i][j], slot, 8);
+
+            #pragma unroll
+            for (uint kk = 0; kk < ABK; kk += 8) {
+                simdgroup_matrix<half, 8, 8> a_frag[ATM];
+                simdgroup_matrix<half, 8, 8> b_frag[ATN];
+                #pragma unroll
+                for (uint i = 0; i < ATM; ++i) {
+                    simdgroup_load(a_frag[i], sA + (sg_r0 + i * 8) * ABK + kk, ABK);
+                }
+                #pragma unroll
+                for (uint j = 0; j < ATN; ++j) {
+                    simdgroup_load(b_frag[j], sB + kk * ABN + sg_c0 + j * 8, ABN);
+                }
+                #pragma unroll
+                for (uint i = 0; i < ATM; ++i)
+                    #pragma unroll
+                    for (uint j = 0; j < ATN; ++j)
+                        simdgroup_multiply_accumulate(acc[i][j], a_frag[i], b_frag[j], acc[i][j]);
+            }
             threadgroup_barrier(mem_flags::mem_threadgroup);
-            const uint gRow = baseRow + sg_row * (ATM * 8) + i * 8;
-            const uint gCol = baseCol + sg_col * (ATN * 8) + j * 8;
-            for (uint k = 0; k < 64; k += 32) {
-                const uint idx = k + slid;
-                if (idx < 64) {
-                    const uint r = idx >> 3;
-                    const uint c = idx & 7;
-                    const uint Gr = gRow + r;
-                    const uint Gc = gCol + c;
-                    if (Gr < M && Gc < N) {
-                        float s = slot[r * 8 + c] * alpha;
-                        if (beta != 0.0f) s += (float)C[Gr * ldc + Gc] * beta;
-                        C[Gr * ldc + Gc] = (half)s;
+        }
+    } else {
+        for (uint kBlock = 0; kBlock < K; kBlock += ABK) {
+            const bool full_k = (kBlock + ABK <= K);
+            const bool full_a = (full_tile_m && full_k);
+            const bool full_b = (full_tile_n && full_k);
+
+            if (sgid == 0) {
+                tc::simdgroup_event ev[2];
+                if (full_a) {
+                    ev[0].async_copy<half>(
+                        sA, ABK, ushort2(ABK, ABM),
+                        A + baseRow * lda + kBlock, lda, ushort2(ABK, ABM));
+                }
+                if (full_b) {
+                    ev[1].async_copy<half>(
+                        sB, ABN, ushort2(ABN, ABK),
+                        B + kBlock * ldb + baseCol, ldb, ushort2(ABN, ABK));
+                }
+                tc::simdgroup_event::wait((full_a && full_b) ? 2 : (full_a || full_b) ? 1 : 0, ev);
+            }
+
+            if (!full_a || !full_b) {
+                if (!full_a) {
+                    for (uint idx = tid; idx < ABM * ABK; idx += ATHREADS) {
+                        const uint row = idx / ABK;
+                        const uint col = idx % ABK;
+                        const uint gr = baseRow + row;
+                        const uint gc = kBlock + col;
+                        sA[row * ABK + col] = (gr < M && gc < K) ? A[gr * lda + gc] : half(0);
+                    }
+                }
+                if (!full_b) {
+                    for (uint idx = tid; idx < ABK * ABN; idx += ATHREADS) {
+                        const uint row = idx / ABN;
+                        const uint col = idx % ABN;
+                        const uint gr = kBlock + row;
+                        const uint gc = baseCol + col;
+                        sB[row * ABN + col] = (gr < K && gc < N) ? B[gr * ldb + gc] : half(0);
                     }
                 }
             }
+
             threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            #pragma unroll
+            for (uint kk = 0; kk < ABK; kk += 8) {
+                simdgroup_matrix<half, 8, 8> a_frag[ATM];
+                simdgroup_matrix<half, 8, 8> b_frag[ATN];
+                #pragma unroll
+                for (uint i = 0; i < ATM; ++i) {
+                    simdgroup_load(a_frag[i], sA + (sg_r0 + i * 8) * ABK + kk, ABK);
+                }
+                #pragma unroll
+                for (uint j = 0; j < ATN; ++j) {
+                    simdgroup_load(b_frag[j], sB + kk * ABN + sg_c0 + j * 8, ABN);
+                }
+                #pragma unroll
+                for (uint i = 0; i < ATM; ++i)
+                    #pragma unroll
+                    for (uint j = 0; j < ATN; ++j)
+                        simdgroup_multiply_accumulate(acc[i][j], a_frag[i], b_frag[j], acc[i][j]);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+
+    threadgroup float scratch[AWM * AWN * 64];
+    threadgroup float* slot = scratch + sgid * 64;
+    const uint r0 = slid >> 3;
+    const uint c0 = slid & 7;
+    const uint r1 = (slid + 32) >> 3;
+    const uint c1 = (slid + 32) & 7;
+    for (uint i = 0; i < ATM; ++i) {
+        for (uint j = 0; j < ATN; ++j) {
+            simdgroup_store(acc[i][j], slot, 8);
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            const uint gRow = baseRow + sg_r0 + i * 8;
+            const uint gCol = baseCol + sg_c0 + j * 8;
+            const uint Gr0 = gRow + r0;
+            const uint Gc0 = gCol + c0;
+            if (Gr0 < M && Gc0 < N) {
+                float s = slot[slid] * alpha;
+                if (beta != 0.0f) s += (float)C[Gr0 * ldc + Gc0] * beta;
+                C[Gr0 * ldc + Gc0] = (half)s;
+            }
+            const uint Gr1 = gRow + r1;
+            const uint Gc1 = gCol + c1;
+            if (Gr1 < M && Gc1 < N) {
+                float s = slot[slid + 32] * alpha;
+                if (beta != 0.0f) s += (float)C[Gr1 * ldc + Gc1] * beta;
+                C[Gr1 * ldc + Gc1] = (half)s;
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
         }
     }
 }
 
 /* ---------------------------------------------------------------------- *
- * Double-buffered async kernel.
- *
- * Pipelines memory load with compute by maintaining two threadgroup-mem
- * buffer banks (sA0/sA1 and sB0/sB1). While compute consumes bank `r`,
- * the async DMA loads K[k+1] into bank `1-r`. On the next iteration we
- * swap banks. This overlaps memory latency (~hundreds of cycles) with
- * arithmetic, closing the gap to the M2 Ultra fp16 peak.
- *
- * Threadgroup memory: 2 × (64 × 32 × 2 bytes) = 8 KB; well under the
- * 32 KB per-threadgroup limit (occupancy preserved).
+ * True overlapped double-buffered async kernel:
+ *   Issues async DMA for K[k] into next_bank BEFORE computing K[k-1] from
+ *   bank, and waits on the DMA event AFTER compute completes!
  * ---------------------------------------------------------------------- */
 kernel void tc_gemm_f16_f32_async_db(
     device const half*  A     [[buffer(0)]],
@@ -335,16 +373,26 @@ kernel void tc_gemm_f16_f32_async_db(
     constant uint& ldb        [[buffer(9)]],
     constant uint& ldc        [[buffer(10)]],
     uint2 group_id            [[threadgroup_position_in_grid]],
+    uint2 grid_dim            [[threadgroups_per_grid]],
     uint  sgid                [[simdgroup_index_in_threadgroup]],
     uint  slid                [[thread_index_in_simdgroup]])
 {
-    const uint baseRow = group_id.y * DBABM;
-    const uint baseCol = group_id.x * DBABN;
+    constexpr uint SWIZZLE = 8;
+    const uint linear = group_id.y * grid_dim.x + group_id.x;
+    const uint tiles_per_strip = SWIZZLE * grid_dim.x;
+    const uint strip = linear / tiles_per_strip;
+    const uint in_strip = linear - strip * tiles_per_strip;
+    const uint strip_m0 = strip * SWIZZLE;
+    const uint strip_h = min(SWIZZLE, grid_dim.y - strip_m0);
+    const uint tile_x = in_strip / strip_h;
+    const uint tile_y = strip_m0 + (in_strip - tile_x * strip_h);
+
+    const uint baseRow = tile_y * DBABM;
+    const uint baseCol = tile_x * DBABN;
     const uint sg_row = sgid / DBAWN;
     const uint sg_col = sgid % DBAWN;
     const uint tid = sgid * 32 + slid;
 
-    /* Two buffer banks for ping-pong. */
     threadgroup half sA[2][DBABM * DBABK];
     threadgroup half sB[2][DBABK * DBABN];
 
@@ -357,35 +405,31 @@ kernel void tc_gemm_f16_f32_async_db(
     const bool full_tile_n = (baseCol + DBABN <= N);
     const uint n_k_blocks = (K + DBABK - 1) / DBABK;
 
-    /* Macro inlines for Metal (no lambdas). */
-#define DB_LOAD_BLOCK(kBlock, bank) do {                                          \
-        const bool _full_k = ((kBlock) + DBABK <= K);                            \
-        const bool _full_a = (full_tile_m && _full_k);                           \
-        const bool _full_b = (full_tile_n && _full_k);                           \
-        if (sgid == 0) {                                                          \
-            tc::simdgroup_event _ev[2];                                           \
-            if (_full_a) {                                                        \
-                _ev[0].async_copy<half>(                                          \
-                    sA[bank], DBABK, ushort2(DBABK, DBABM),                       \
-                    A + baseRow * lda + (kBlock), lda, ushort2(DBABK, DBABM));    \
-            }                                                                     \
-            if (_full_b) {                                                        \
-                _ev[1].async_copy<half>(                                          \
-                    sB[bank], DBABN, ushort2(DBABN, DBABK),                       \
-                    B + (kBlock) * ldb + baseCol, ldb, ushort2(DBABN, DBABK));    \
-            }                                                                     \
-            tc::simdgroup_event::wait(                                            \
-                (_full_a && _full_b) ? 2 : (_full_a || _full_b) ? 1 : 0, _ev);   \
+#define DB_ISSUE_BLOCK(kBlock, bank, evA, evB, hasA, hasB) do {                   \
+        const bool _full_k = ((kBlock) + DBABK <= K);                             \
+        (hasA) = (full_tile_m && _full_k);                                        \
+        (hasB) = (full_tile_n && _full_k);                                        \
+        if ((hasA) && sgid == 0) {                                                \
+            (evA).async_copy<half>(                                               \
+                sA[bank], DBABK, ushort2(DBABK, DBABM),                           \
+                A + baseRow * lda + (kBlock), lda, ushort2(DBABK, DBABM));        \
         }                                                                         \
-        if (!_full_a || !_full_b) {                                               \
-            for (uint _idx = tid; _idx < DBABM * DBABK; _idx += DBATHREADS) {    \
+        if ((hasB) && sgid == 1) {                                                \
+            (evB).async_copy<half>(                                               \
+                sB[bank], DBABN, ushort2(DBABN, DBABK),                           \
+                B + (kBlock) * ldb + baseCol, ldb, ushort2(DBABN, DBABK));        \
+        }                                                                         \
+        if (!(hasA)) {                                                            \
+            for (uint _idx = tid; _idx < DBABM * DBABK; _idx += DBATHREADS) {     \
                 const uint _row = _idx / DBABK;                                   \
                 const uint _col = _idx % DBABK;                                   \
                 const uint _gr = baseRow + _row;                                  \
                 const uint _gc = (kBlock) + _col;                                 \
                 sA[bank][_row * DBABK + _col] = (_gr < M && _gc < K) ? A[_gr * lda + _gc] : half(0); \
             }                                                                     \
-            for (uint _idx = tid; _idx < DBABK * DBABN; _idx += DBATHREADS) {    \
+        }                                                                         \
+        if (!(hasB)) {                                                            \
+            for (uint _idx = tid; _idx < DBABK * DBABN; _idx += DBATHREADS) {     \
                 const uint _row = _idx / DBABN;                                   \
                 const uint _col = _idx % DBABN;                                   \
                 const uint _gr = (kBlock) + _row;                                 \
@@ -396,7 +440,7 @@ kernel void tc_gemm_f16_f32_async_db(
     } while (0)
 
 #define DB_COMPUTE_BLOCK(bank) do {                                               \
-        for (uint _kk = 0; _kk < DBABK; _kk += 8) {                              \
+        for (uint _kk = 0; _kk < DBABK; _kk += 8) {                               \
             simdgroup_matrix<half, 8, 8> _a_frag[DBATM];                          \
             simdgroup_matrix<half, 8, 8> _b_frag[DBATN];                          \
             for (uint _i = 0; _i < DBATM; ++_i) {                                 \
@@ -413,50 +457,60 @@ kernel void tc_gemm_f16_f32_async_db(
         }                                                                         \
     } while (0)
 
-    /* Prime: load K[0] into bank 0. */
-    DB_LOAD_BLOCK(0, 0);
+    /* Prime: issue + wait K[0] into bank 0. */
+    tc::simdgroup_event ev_a, ev_b;
+    bool has_a = false, has_b = false;
+    DB_ISSUE_BLOCK(0, 0, ev_a, ev_b, has_a, has_b);
+    if (has_a && sgid == 0) tc::simdgroup_event::wait(1, &ev_a);
+    if (has_b && sgid == 1) tc::simdgroup_event::wait(1, &ev_b);
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    /* Main loop: while compute uses bank `bank`, async-load next iter into 1-bank. */
+    /* Main loop: issue async DMA for K[k] into next_bank, compute K[k-1] from
+     * bank IN PARALLEL, then wait for K[k]'s DMA before swapping banks. */
     uint bank = 0;
     for (uint k = 1; k < n_k_blocks; ++k) {
         const uint next_bank = 1 - bank;
-        DB_LOAD_BLOCK(k * DBABK, next_bank);
+        DB_ISSUE_BLOCK(k * DBABK, next_bank, ev_a, ev_b, has_a, has_b);
         DB_COMPUTE_BLOCK(bank);
+        if (has_a && sgid == 0) tc::simdgroup_event::wait(1, &ev_a);
+        if (has_b && sgid == 1) tc::simdgroup_event::wait(1, &ev_b);
         threadgroup_barrier(mem_flags::mem_threadgroup);
         bank = next_bank;
     }
     DB_COMPUTE_BLOCK(bank);
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-#undef DB_LOAD_BLOCK
+#undef DB_ISSUE_BLOCK
 #undef DB_COMPUTE_BLOCK
 
-    /* Store (same as the single-buffer variant). */
+    /* Store via simdgroup-private scratch with simdgroup_barrier only. */
     threadgroup float scratch[DBAWM * DBAWN * 64];
     threadgroup float* slot = scratch + sgid * 64;
+    const uint r0 = slid >> 3;
+    const uint c0 = slid & 7;
+    const uint r1 = (slid + 32) >> 3;
+    const uint c1 = (slid + 32) & 7;
     for (uint i = 0; i < DBATM; ++i) {
         for (uint j = 0; j < DBATN; ++j) {
-            threadgroup_barrier(mem_flags::mem_threadgroup);
             simdgroup_store(acc[i][j], slot, 8);
-            threadgroup_barrier(mem_flags::mem_threadgroup);
+            simdgroup_barrier(mem_flags::mem_threadgroup);
             const uint gRow = baseRow + sg_row * (DBATM * 8) + i * 8;
             const uint gCol = baseCol + sg_col * (DBATN * 8) + j * 8;
-            for (uint k = 0; k < 64; k += 32) {
-                const uint idx = k + slid;
-                if (idx < 64) {
-                    const uint r = idx >> 3;
-                    const uint c = idx & 7;
-                    const uint Gr = gRow + r;
-                    const uint Gc = gCol + c;
-                    if (Gr < M && Gc < N) {
-                        float s = slot[r * 8 + c] * alpha;
-                        if (beta != 0.0f) s += (float)C[Gr * ldc + Gc] * beta;
-                        C[Gr * ldc + Gc] = (half)s;
-                    }
-                }
+            const uint Gr0 = gRow + r0;
+            const uint Gc0 = gCol + c0;
+            if (Gr0 < M && Gc0 < N) {
+                float s = slot[slid] * alpha;
+                if (beta != 0.0f) s += (float)C[Gr0 * ldc + Gc0] * beta;
+                C[Gr0 * ldc + Gc0] = (half)s;
             }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
+            const uint Gr1 = gRow + r1;
+            const uint Gc1 = gCol + c1;
+            if (Gr1 < M && Gc1 < N) {
+                float s = slot[slid + 32] * alpha;
+                if (beta != 0.0f) s += (float)C[Gr1 * ldc + Gc1] * beta;
+                C[Gr1 * ldc + Gc1] = (half)s;
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
         }
     }
 }
