@@ -401,9 +401,9 @@ extern "C" tc_status_t tc_fused_rmsnorm_gemv(tc_context* ctx,
         [enc setBytes:&N_u length:sizeof(N_u) atIndex:5];
         [enc setBytes:&K_u length:sizeof(K_u) atIndex:6];
         [enc setBytes:&eps length:sizeof(eps) atIndex:7];
-        const uint32_t T = threads_for_d(K_u);
-        [enc dispatchThreadgroups:MTLSizeMake(N_u, M_u, 1)
-            threadsPerThreadgroup:MTLSizeMake(T, 1, 1)];
+        const uint32_t col_tiles = (N_u + 63u) / 64u;
+        [enc dispatchThreadgroups:MTLSizeMake(col_tiles, M_u, 1)
+            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         [enc endEncoding];
         [cmd commit];
         [cmd waitUntilCompleted];
@@ -439,9 +439,9 @@ extern "C" tc_status_t tc_fused_layernorm_gemv(tc_context* ctx,
         [enc setBytes:&N_u length:sizeof(N_u) atIndex:6];
         [enc setBytes:&K_u length:sizeof(K_u) atIndex:7];
         [enc setBytes:&eps length:sizeof(eps) atIndex:8];
-        const uint32_t T = threads_for_d(K_u);
-        [enc dispatchThreadgroups:MTLSizeMake(N_u, M_u, 1)
-            threadsPerThreadgroup:MTLSizeMake(T, 1, 1)];
+        const uint32_t col_tiles = (N_u + 63u) / 64u;
+        [enc dispatchThreadgroups:MTLSizeMake(col_tiles, M_u, 1)
+            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         [enc endEncoding];
         [cmd commit];
         [cmd waitUntilCompleted];

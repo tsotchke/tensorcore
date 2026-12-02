@@ -64,11 +64,32 @@ kernel void tc_rmsnorm_forward(
 {
     if (group_id >= N) return;
     const uint row = group_id;
+    device const half* x_row = X + (size_t)row * D;
+    device       half* y_row = Y + (size_t)row * D;
 
     threadgroup float scratch[32];
     float local = 0.0f;
+    if ((D & 3u) == 0u) {
+        const uint d4 = D >> 2;
+        device const half4* x4 = reinterpret_cast<device const half4*>(x_row);
+        device const half4* g4 = reinterpret_cast<device const half4*>(gamma);
+        device       half4* y4 = reinterpret_cast<device       half4*>(y_row);
+        for (uint i = tid; i < d4; i += threads) {
+            const float4 xv = float4(x4[i]);
+            local += dot(xv, xv);
+        }
+        const float total = tg_sum_broadcast(local, scratch, tid, threads);
+        const float rstd = rsqrt(total / (float)D + eps);
+        if (tid == 0) rstd_o[row] = rstd;
+
+        for (uint i = tid; i < d4; i += threads) {
+            y4[i] = half4(float4(x4[i]) * rstd * float4(g4[i]));
+        }
+        return;
+    }
+
     for (uint i = tid; i < D; i += threads) {
-        const float x = (float)X[row * D + i];
+        const float x = (float)x_row[i];
         local += x * x;
     }
     const float total = tg_sum_broadcast(local, scratch, tid, threads);
@@ -77,8 +98,7 @@ kernel void tc_rmsnorm_forward(
     if (tid == 0) rstd_o[row] = rstd;
 
     for (uint i = tid; i < D; i += threads) {
-        const float g = (float)gamma[i];
-        Y[row * D + i] = (half)((float)X[row * D + i] * rstd * g);
+        y_row[i] = (half)((float)x_row[i] * rstd * (float)gamma[i]);
     }
 }
 
@@ -88,39 +108,48 @@ kernel void tc_rmsnorm_backward(
     device const half*  dY      [[buffer(2)]],
     device const float* rstd    [[buffer(3)]],
     device       half*  dX      [[buffer(4)]],
-    device       float* dgamma  [[buffer(5)]],   /* atomic accumulate */
+    device       float* dgamma  [[buffer(5)]],   /* accumulated in tc_rmsnorm_reduce_dgamma */
     constant uint& N            [[buffer(6)]],
     constant uint& D            [[buffer(7)]],
     uint  group_id              [[threadgroup_position_in_grid]],
     uint  tid                   [[thread_index_in_threadgroup]],
     uint  threads               [[threads_per_threadgroup]])
 {
+    (void)dgamma;
     if (group_id >= N) return;
     const uint row = group_id;
     const float r = rstd[row];
+    device const half* x_row  = X  + (size_t)row * D;
+    device const half* dy_row = dY + (size_t)row * D;
+    device       half* dx_row = dX + (size_t)row * D;
 
     threadgroup float scratch[32];
     float local = 0.0f;
-    for (uint i = tid; i < D; i += threads) {
-        local += (float)dY[row * D + i] * (float)gamma[i] * (float)X[row * D + i];
+    if ((D & 3u) == 0u) {
+        const uint d4 = D >> 2;
+        device const half4* x4  = reinterpret_cast<device const half4*>(x_row);
+        device const half4* g4  = reinterpret_cast<device const half4*>(gamma);
+        device const half4* dy4 = reinterpret_cast<device const half4*>(dy_row);
+        device       half4* dx4 = reinterpret_cast<device       half4*>(dx_row);
+        for (uint i = tid; i < d4; i += threads) {
+            local += dot(float4(dy4[i]) * float4(g4[i]), float4(x4[i]));
+        }
+        const float dot_val = tg_sum_broadcast(local, scratch, tid, threads);
+        const float scale = dot_val * (r * r * r / (float)D);
+        for (uint i = tid; i < d4; i += threads) {
+            dx4[i] = half4(float4(dy4[i]) * float4(g4[i]) * r - float4(x4[i]) * scale);
+        }
+        return;
     }
-    const float dot = tg_sum_broadcast(local, scratch, tid, threads);
 
-    const float scale = r * r * r / (float)D;
     for (uint i = tid; i < D; i += threads) {
-        const float x = (float)X[row * D + i];
-        const float dy = (float)dY[row * D + i];
-        const float g = (float)gamma[i];
-        const float dx = dy * g * r - x * dot * scale;
-        dX[row * D + i] = (half)dx;
-        /* dgamma_i += dY_i * X_i * rstd  — atomic across rows */
-        const float dg = dy * x * r;
-        atomic_fetch_add_explicit(
-            (device atomic_uint*)&dgamma[i], 0, memory_order_relaxed);  /* warmup */
-        (void)dg;
-        /* Actual accumulation: use atomic_float when available; fallback to
-         * two-phase reduction in v0.2. For v0.1 we ship a separate reduction
-         * kernel (tc_rmsnorm_reduce_dgamma) called after this. */
+        local += (float)dy_row[i] * (float)gamma[i] * (float)x_row[i];
+    }
+    const float dot_val = tg_sum_broadcast(local, scratch, tid, threads);
+
+    const float scale = dot_val * (r * r * r / (float)D);
+    for (uint i = tid; i < D; i += threads) {
+        dx_row[i] = (half)((float)dy_row[i] * (float)gamma[i] * r - (float)x_row[i] * scale);
     }
 }
 
@@ -163,11 +192,37 @@ kernel void tc_layernorm_forward(
 {
     if (group_id >= N) return;
     const uint row = group_id;
+    device const half* x_row = X + (size_t)row * D;
+    device       half* y_row = Y + (size_t)row * D;
 
     threadgroup float scratch[32];
     float ls = 0.0f, lsq = 0.0f;
+    if ((D & 3u) == 0u) {
+        const uint d4 = D >> 2;
+        device const half4* x4 = reinterpret_cast<device const half4*>(x_row);
+        device const half4* g4 = reinterpret_cast<device const half4*>(gamma);
+        device const half4* b4 = reinterpret_cast<device const half4*>(beta);
+        device       half4* y4 = reinterpret_cast<device       half4*>(y_row);
+        for (uint i = tid; i < d4; i += threads) {
+            const float4 xv = float4(x4[i]);
+            ls  += xv.x + xv.y + xv.z + xv.w;
+            lsq += dot(xv, xv);
+        }
+        const float s  = tg_sum_broadcast(ls,  scratch, tid, threads);
+        const float sq = tg_sum_broadcast(lsq, scratch, tid, threads);
+        const float mean = s / (float)D;
+        const float var  = max(sq / (float)D - mean * mean, 0.0f);
+        const float rstd = rsqrt(var + eps);
+        if (tid == 0) { mean_o[row] = mean; rstd_o[row] = rstd; }
+
+        for (uint i = tid; i < d4; i += threads) {
+            y4[i] = half4((float4(x4[i]) - mean) * rstd * float4(g4[i]) + float4(b4[i]));
+        }
+        return;
+    }
+
     for (uint i = tid; i < D; i += threads) {
-        const float x = (float)X[row * D + i];
+        const float x = (float)x_row[i];
         ls += x;
         lsq += x * x;
     }
@@ -175,15 +230,15 @@ kernel void tc_layernorm_forward(
     const float sq = tg_sum_broadcast(lsq, scratch, tid, threads);
 
     const float mean = s / (float)D;
-    const float var  = sq / (float)D - mean * mean;
+    const float var  = max(sq / (float)D - mean * mean, 0.0f);
     const float rstd = rsqrt(var + eps);
     if (tid == 0) { mean_o[row] = mean; rstd_o[row] = rstd; }
 
     for (uint i = tid; i < D; i += threads) {
-        const float x = (float)X[row * D + i];
+        const float x = (float)x_row[i];
         const float g = (float)gamma[i];
         const float b = (float)beta[i];
-        Y[row * D + i] = (half)((x - mean) * rstd * g + b);
+        y_row[i] = (half)((x - mean) * rstd * g + b);
     }
 }
 
@@ -299,9 +354,10 @@ kernel void tc_swiglu_forward(
     uint i                     [[thread_position_in_grid]])
 {
     if (i >= n) return;
+    constexpr float NEG_LOG2E = -1.4426950408889634f;
     const float g = (float)gate[i];
     const float u = (float)up[i];
-    const float silu_g = g / (1.0f + exp(-g));
+    const float silu_g = g / (1.0f + exp2(g * NEG_LOG2E));
     out[i] = (half)(silu_g * u);
 }
 
@@ -315,12 +371,12 @@ kernel void tc_swiglu_backward(
     uint i                     [[thread_position_in_grid]])
 {
     if (i >= n) return;
+    constexpr float NEG_LOG2E = -1.4426950408889634f;
     const float g = (float)gate[i];
     const float u = (float)up[i];
     const float dz = (float)dout[i];
-    const float sig = 1.0f / (1.0f + exp(-g));
+    const float sig = 1.0f / (1.0f + exp2(g * NEG_LOG2E));
     const float silu_g = g * sig;
-    /* d(silu)/dg = sig * (1 + g * (1 - sig)) */
     const float d_silu = sig * (1.0f + g * (1.0f - sig));
     dgate[i] = (half)(dz * u * d_silu);
     dup[i]   = (half)(dz * silu_g);
