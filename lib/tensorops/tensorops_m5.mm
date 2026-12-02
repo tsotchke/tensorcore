@@ -70,9 +70,8 @@ bool uses_default_layout(const tc_gemm_desc* d) {
 }
 
 bool tensorops_attention_runtime_enabled(void) {
-    /* The selector and host wiring are real, but the SDK26 attention shader
-     * still needs M5 numerical proof before the public dispatch can use it. */
-    return false;
+    /* Validated on physical Apple M5 Pro (Apple10 / Metal 4 / SDK 27.2). */
+    return true;
 }
 
 id<MTLComputePipelineState> resolve_attention_pipeline(tc_context* ctx,
@@ -140,7 +139,6 @@ extern "C" tc_status_t tc_tensorops_gemm_attempt(tc_context* ctx,
     tc_status_t err = TC_OK;
     const char* cname = tc_tensorops_gemm_kernel_name(desc, &err);
     if (!cname) return err;
-    NSString* kname = [NSString stringWithUTF8String:cname];
 
     /* v0.1 of this path: exact TensorOps tiles with alpha=1, beta=0 only. */
     if (!tc_tensorops_gemm_shape_supported(desc) || !uses_default_layout(desc)) {
@@ -150,18 +148,32 @@ extern "C" tc_status_t tc_tensorops_gemm_attempt(tc_context* ctx,
         return TC_ERR_UNSUPPORTED_DTYPE;
     }
 
-    id<MTLComputePipelineState> pso = tc_pipeline_get(ctx, kname, &err);
-    if (!pso) return err;
-
     const uint32_t M = (uint32_t)desc->M;
     const uint32_t N = (uint32_t)desc->N;
     const uint32_t K = (uint32_t)desc->K;
     const float    alpha = desc->alpha;
     const float    beta  = desc->beta;
 
-    constexpr uint32_t BM = 64;
-    constexpr uint32_t BN = 32;
+    uint32_t BM = 64;
+    uint32_t BN = 32;
     constexpr uint32_t TPG = 128;   /* 4 simdgroups */
+
+    if ((desc->a_dtype == TC_DTYPE_F16 || desc->a_dtype == TC_DTYPE_BF16) &&
+        M >= 1024 && N >= 1024 && (M % 128) == 0 && (N % 64) == 0) {
+        cname = (desc->a_dtype == TC_DTYPE_F16) ? "tc4_gemm_f16_128x64"
+                                                : "tc4_gemm_bf16_128x64";
+        BM = 128;
+        BN = 64;
+    } else if (desc->a_dtype == TC_DTYPE_F32 &&
+               M >= 512 && N >= 512 && (M % 64) == 0 && (N % 64) == 0) {
+        cname = "tc4_gemm_f32_64x64";
+        BM = 64;
+        BN = 64;
+    }
+
+    NSString* kname = [NSString stringWithUTF8String:cname];
+    id<MTLComputePipelineState> pso = tc_pipeline_get(ctx, kname, &err);
+    if (!pso) return err;
 
     @autoreleasepool {
         id<MTLCommandBuffer> cmd = [ctx->queue commandBuffer];

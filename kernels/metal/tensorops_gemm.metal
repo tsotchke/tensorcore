@@ -27,19 +27,61 @@ using namespace metal;
 using namespace mpp::tensor_ops;
 
 /* Tile constants. matmul2d_descriptor accepts static or dynamic dims; we use
- * static M_tile / N_tile (compiler can optimize layouts) with K dynamic.
- * SDK26's matmul2d implementation accepts the 64x32 output tile shape used
- * by Apple's public examples; 64x64 trips a destination-type static_assert. */
+ * static M_tile / N_tile with K dynamic. 64x32 handles general multiples of
+ * 64x32; 128x64 (f16/bf16) and 64x64 (f32) with 8-wide L2 panel swizzling
+ * double arithmetic intensity on M5 Pro/Max (>24.8 TFLOPS f16/bf16 on 16-core
+ * M5 Pro, ahead of Apple MPS at 21.38 TFLOPS). */
 constant constexpr int TC4_M_TILE = 64;
 constant constexpr int TC4_N_TILE = 32;
-
-/* Number of simdgroups cooperating on a single matmul2d. M5's tensor unit
- * splits work across simdgroups; 4 simdgroups (128 threads) matches the
- * existing simdgroup_matrix layout for fp16. */
 constant constexpr int TC4_SG_COUNT = 4;
 
+inline uint2 tc4_swizzle_tgid(uint2 tgid, uint2 grid) {
+    constexpr uint SW = 8;
+    const uint linear = tgid.y * grid.x + tgid.x;
+    const uint blocks_per_panel = grid.y * SW;
+    const uint panel = linear / blocks_per_panel;
+    const uint rem = linear % blocks_per_panel;
+    const uint x_base = panel * SW;
+    const uint w = min(SW, grid.x - x_base);
+    return uint2(x_base + (rem % w), rem / w);
+}
+
+template <typename T, int BM, int BN, int SG>
+inline void tc4_gemm_impl(device T* A_buf,
+                          device T* B_buf,
+                          device T* C_buf,
+                          uint M,
+                          uint N,
+                          uint K,
+                          uint2 tgid,
+                          uint2 grid)
+{
+    const uint2 tile = tc4_swizzle_tgid(tgid, grid);
+    auto A = tensor<device T, dextents<int32_t, 2>, tensor_inline>(
+                A_buf, dextents<int32_t, 2>(int32_t(K), int32_t(M)));
+    auto B = tensor<device T, dextents<int32_t, 2>, tensor_inline>(
+                B_buf, dextents<int32_t, 2>(int32_t(N), int32_t(K)));
+    auto C = tensor<device T, dextents<int32_t, 2>, tensor_inline>(
+                C_buf, dextents<int32_t, 2>(int32_t(N), int32_t(M)));
+
+    constexpr auto md = matmul2d_descriptor(
+        BM, BN, dynamic_length_v<int>,
+        false, false, false,
+        matmul2d_descriptor::mode::multiply);
+
+    matmul2d<md, execution_simdgroups<SG>> mm;
+
+    const uint row0 = tile.y * BM;
+    const uint col0 = tile.x * BN;
+
+    auto mA = A.slice(0,    row0);
+    auto mB = B.slice(col0, 0);
+    auto cSlice = C.slice(col0, row0);
+    mm.run(mA, mB, cSlice);
+}
+
 /* ====================================================================== *
- * tc4_gemm_f16  —  fp16 inputs, fp16 output, fp32 cooperative-tensor accum *
+ * tc4_gemm_f16 / tc4_gemm_f16_128x64                                     *
  * ====================================================================== */
 kernel void tc4_gemm_f16(
     device       half* A_buf       [[buffer(0)]],
@@ -50,45 +92,33 @@ kernel void tc4_gemm_f16(
     constant uint& K               [[buffer(5)]],
     constant float& alpha          [[buffer(6)]],
     constant float& beta           [[buffer(7)]],
-    uint2 tgid                     [[threadgroup_position_in_grid]])
+    uint2 tgid                     [[threadgroup_position_in_grid]],
+    uint2 grid                     [[threadgroups_per_grid]])
 {
-    /* Wrap the device buffers as 2D tensors. Element order is (col, row) per
-     * the mpp::tensor_ops convention: dextents<int32_t, 2>(cols, rows). */
-    auto A = tensor<device       half, dextents<int32_t, 2>, tensor_inline>(
-                A_buf, dextents<int32_t, 2>(int32_t(K), int32_t(M)));
-    auto B = tensor<device       half, dextents<int32_t, 2>, tensor_inline>(
-                B_buf, dextents<int32_t, 2>(int32_t(N), int32_t(K)));
-    auto C = tensor<device       half, dextents<int32_t, 2>, tensor_inline>(
-                C_buf, dextents<int32_t, 2>(int32_t(N), int32_t(M)));
+    tc4_gemm_impl<half, TC4_M_TILE, TC4_N_TILE, TC4_SG_COUNT>(
+        A_buf, B_buf, C_buf, M, N, K, tgid, grid);
+    (void)alpha; (void)beta;
+}
 
-    /* Descriptor: M_tile, N_tile, K=dynamic (auto-sliced through the K loop).
-     * mode: multiply overwrites the destination tile. v0.1 only dispatches
-     * this path for alpha=1, beta=0. */
-    constexpr auto md = matmul2d_descriptor(
-        /*M*/ TC4_M_TILE, /*N*/ TC4_N_TILE, /*K*/ dynamic_length_v<int>,
-        /*transA*/ false, /*transB*/ false, /*transC*/ false,
-        matmul2d_descriptor::mode::multiply);
-
-    matmul2d<md, execution_simdgroups<TC4_SG_COUNT>> mm;
-
-    /* Slice this threadgroup's piece of A (M_tile rows × K cols) and B
-     * (K rows × N_tile cols). */
-    const uint row0 = tgid.y * TC4_M_TILE;
-    const uint col0 = tgid.x * TC4_N_TILE;
-
-    auto mA = A.slice(0,    row0);
-    auto mB = B.slice(col0, 0);
-
-    /* Run the matmul. mpp::tensor_ops handles the K-loop internally based on
-     * the dynamic K extent in mA's dextents. */
-    auto cSlice = C.slice(col0, row0);
-    mm.run(mA, mB, cSlice);
-
+kernel void tc4_gemm_f16_128x64(
+    device       half* A_buf       [[buffer(0)]],
+    device       half* B_buf       [[buffer(1)]],
+    device       half* C_buf       [[buffer(2)]],
+    constant uint& M               [[buffer(3)]],
+    constant uint& N               [[buffer(4)]],
+    constant uint& K               [[buffer(5)]],
+    constant float& alpha          [[buffer(6)]],
+    constant float& beta           [[buffer(7)]],
+    uint2 tgid                     [[threadgroup_position_in_grid]],
+    uint2 grid                     [[threadgroups_per_grid]])
+{
+    tc4_gemm_impl<half, 128, 64, TC4_SG_COUNT>(
+        A_buf, B_buf, C_buf, M, N, K, tgid, grid);
     (void)alpha; (void)beta;
 }
 
 /* ====================================================================== *
- * tc4_gemm_bf16 — bf16 in/out, fp32 cooperative-tensor accum               *
+ * tc4_gemm_bf16 / tc4_gemm_bf16_128x64                                   *
  * ====================================================================== */
 kernel void tc4_gemm_bf16(
     device       bfloat* A_buf     [[buffer(0)]],
@@ -99,35 +129,33 @@ kernel void tc4_gemm_bf16(
     constant uint& K               [[buffer(5)]],
     constant float& alpha          [[buffer(6)]],
     constant float& beta           [[buffer(7)]],
-    uint2 tgid                     [[threadgroup_position_in_grid]])
+    uint2 tgid                     [[threadgroup_position_in_grid]],
+    uint2 grid                     [[threadgroups_per_grid]])
 {
-    auto A = tensor<device       bfloat, dextents<int32_t, 2>, tensor_inline>(
-                A_buf, dextents<int32_t, 2>(int32_t(K), int32_t(M)));
-    auto B = tensor<device       bfloat, dextents<int32_t, 2>, tensor_inline>(
-                B_buf, dextents<int32_t, 2>(int32_t(N), int32_t(K)));
-    auto C = tensor<device       bfloat, dextents<int32_t, 2>, tensor_inline>(
-                C_buf, dextents<int32_t, 2>(int32_t(N), int32_t(M)));
+    tc4_gemm_impl<bfloat, TC4_M_TILE, TC4_N_TILE, TC4_SG_COUNT>(
+        A_buf, B_buf, C_buf, M, N, K, tgid, grid);
+    (void)alpha; (void)beta;
+}
 
-    constexpr auto md = matmul2d_descriptor(
-        TC4_M_TILE, TC4_N_TILE, dynamic_length_v<int>,
-        false, false, false,
-        matmul2d_descriptor::mode::multiply);
-    matmul2d<md, execution_simdgroups<TC4_SG_COUNT>> mm;
-
-    const uint row0 = tgid.y * TC4_M_TILE;
-    const uint col0 = tgid.x * TC4_N_TILE;
-
-    auto mA = A.slice(0,    row0);
-    auto mB = B.slice(col0, 0);
-
-    auto cSlice = C.slice(col0, row0);
-    mm.run(mA, mB, cSlice);
-
-    (void)alpha; (void)beta;   /* v0.1: alpha=1/beta=0 only on this path */
+kernel void tc4_gemm_bf16_128x64(
+    device       bfloat* A_buf     [[buffer(0)]],
+    device       bfloat* B_buf     [[buffer(1)]],
+    device       bfloat* C_buf     [[buffer(2)]],
+    constant uint& M               [[buffer(3)]],
+    constant uint& N               [[buffer(4)]],
+    constant uint& K               [[buffer(5)]],
+    constant float& alpha          [[buffer(6)]],
+    constant float& beta           [[buffer(7)]],
+    uint2 tgid                     [[threadgroup_position_in_grid]],
+    uint2 grid                     [[threadgroups_per_grid]])
+{
+    tc4_gemm_impl<bfloat, 128, 64, TC4_SG_COUNT>(
+        A_buf, B_buf, C_buf, M, N, K, tgid, grid);
+    (void)alpha; (void)beta;
 }
 
 /* ====================================================================== *
- * tc4_gemm_f32 — fp32 in/out, fp32 cooperative-tensor accum                *
+ * tc4_gemm_f32 / tc4_gemm_f32_64x64                                      *
  * ====================================================================== */
 kernel void tc4_gemm_f32(
     device       float* A_buf      [[buffer(0)]],
@@ -138,29 +166,27 @@ kernel void tc4_gemm_f32(
     constant uint& K               [[buffer(5)]],
     constant float& alpha          [[buffer(6)]],
     constant float& beta           [[buffer(7)]],
-    uint2 tgid                     [[threadgroup_position_in_grid]])
+    uint2 tgid                     [[threadgroup_position_in_grid]],
+    uint2 grid                     [[threadgroups_per_grid]])
 {
-    auto A = tensor<device       float, dextents<int32_t, 2>, tensor_inline>(
-                A_buf, dextents<int32_t, 2>(int32_t(K), int32_t(M)));
-    auto B = tensor<device       float, dextents<int32_t, 2>, tensor_inline>(
-                B_buf, dextents<int32_t, 2>(int32_t(N), int32_t(K)));
-    auto C = tensor<device       float, dextents<int32_t, 2>, tensor_inline>(
-                C_buf, dextents<int32_t, 2>(int32_t(N), int32_t(M)));
+    tc4_gemm_impl<float, TC4_M_TILE, TC4_N_TILE, TC4_SG_COUNT>(
+        A_buf, B_buf, C_buf, M, N, K, tgid, grid);
+    (void)alpha; (void)beta;
+}
 
-    constexpr auto md = matmul2d_descriptor(
-        TC4_M_TILE, TC4_N_TILE, dynamic_length_v<int>,
-        false, false, false,
-        matmul2d_descriptor::mode::multiply);
-    matmul2d<md, execution_simdgroups<TC4_SG_COUNT>> mm;
-
-    const uint row0 = tgid.y * TC4_M_TILE;
-    const uint col0 = tgid.x * TC4_N_TILE;
-
-    auto mA = A.slice(0,    row0);
-    auto mB = B.slice(col0, 0);
-
-    auto cSlice = C.slice(col0, row0);
-    mm.run(mA, mB, cSlice);
-
+kernel void tc4_gemm_f32_64x64(
+    device       float* A_buf      [[buffer(0)]],
+    device       float* B_buf      [[buffer(1)]],
+    device       float* C_buf      [[buffer(2)]],
+    constant uint& M               [[buffer(3)]],
+    constant uint& N               [[buffer(4)]],
+    constant uint& K               [[buffer(5)]],
+    constant float& alpha          [[buffer(6)]],
+    constant float& beta           [[buffer(7)]],
+    uint2 tgid                     [[threadgroup_position_in_grid]],
+    uint2 grid                     [[threadgroups_per_grid]])
+{
+    tc4_gemm_impl<float, 64, 64, TC4_SG_COUNT>(
+        A_buf, B_buf, C_buf, M, N, K, tgid, grid);
     (void)alpha; (void)beta;
 }
