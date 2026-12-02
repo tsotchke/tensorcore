@@ -1,0 +1,18 @@
+{
+  "name": "@tsotchke/tensorcore-webgpu",
+  "version": "0.2.0",
+  "description": "WebGPU compute shader backend for TensorCore (tiled GEMM, FlashAttention-2, Q4_0/Q8_0 GEMV, RMSNorm/LayerNorm/RoPE/SwiGLU/Softmax/AdamW, Poincare, Quantum gates) with automatic CPU fallback",
+  "type": "module",
+  "main": "src/tensorcore_webgpu.js",
+  "types": "src/tensorcore_webgpu.d.ts",
+  "exports": {
+    ".": {
+      "types": "./src/tensorcore_webgpu.d.ts",
+      "import": "./src/tensorcore_webgpu.js"
+    }
+  },
+  "scripts": {
+    "test": "node test/test_webgpu.mjs"
+  },
+  "license": "MIT"
+}
