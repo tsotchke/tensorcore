@@ -68,6 +68,10 @@ _tc_diloco_capability_query
 _tc_diloco_finalize
 _tc_diloco_init
 _tc_diloco_init_ex
+_tc_glc_kv_compact_page
+_tc_glc_kv_decode_splitk
+_tc_glc_kv_decode_workspace_bytes
+_tc_glc_kv_vec_payload_bytes
 _tc_diloco_inner_steps_completed
 _tc_diloco_last_outer_bytes_sent
 _tc_diloco_last_outer_step_seconds

@@ -1230,6 +1230,20 @@ if _lib is not None:
         _lib.tc_diloco_init_ex.restype = c_int
     except AttributeError:
         pass
+    try:
+        _lib.tc_glc_kv_vec_payload_bytes.argtypes = [c_int, c_size_t]
+        _lib.tc_glc_kv_vec_payload_bytes.restype = c_size_t
+        _lib.tc_glc_kv_decode_workspace_bytes.argtypes = [c_void_p]
+        _lib.tc_glc_kv_decode_workspace_bytes.restype = c_size_t
+        _lib.tc_glc_kv_decode_splitk.argtypes = [
+            c_void_p, c_void_p, c_void_p, c_void_p, c_void_p, c_void_p,
+            c_void_p, c_void_p, c_void_p, c_void_p, c_void_p, c_void_p, c_int]
+        _lib.tc_glc_kv_decode_splitk.restype = c_int
+        _lib.tc_glc_kv_compact_page.argtypes = [
+            c_void_p, c_void_p, c_int, c_int, c_int, c_void_p, c_int]
+        _lib.tc_glc_kv_compact_page.restype = c_int
+    except AttributeError:
+        pass
     _lib.tc_diloco_finalize.argtypes = [c_void_p]
     _lib.tc_diloco_finalize.restype = c_int
     _lib.tc_diloco_add_parameter.argtypes = [c_void_p, c_char_p, c_void_p, c_size_t, c_int]

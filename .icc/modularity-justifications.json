@@ -24,6 +24,13 @@
       "task_id": "tensorcore-production-release-closure-20260824",
       "reason": "The scheduler regression corpus is a temporary co-location of cross-cutting transactions whose setup and failure assertions share one in-process fixture. It remains cohesive while the scheduler contract is being made fail-closed so test discovery cannot silently omit a split module.",
       "mitigation": "Maintain full-file execution in CI and preserve the 61-script aggregate gate. Once scheduler modules stabilize, split the corpus by queue integrity, placement, admission, lifecycle, and reconciliation while retaining a manifest test that proves every partition is executed."
+    },
+    {
+      "path": "lib/distributed/diloco.cpp",
+      "status": "campaign_closure",
+      "task_id": "tensorcore-v020-diloco-modularization",
+      "reason": "DiLoCo state lifecycle, v1/v2 ABI compatibility, Euclidean and Lorentz outer Adam moment persistence, packed FP8/SignSGD pseudo-gradient wire framing, checkpoint state v2/v3 serialization, and elastic dropout-tolerant quorum steps share one internal state machine and C ABI surface during v0.2.0 closure.",
+      "mitigation": "All DiLoCo invariants are gated by test_diloco_state_abi, test_diloco_checkpoint, test_diloco_sparse_fork, test_diloco_dropout_tolerance_fork, and test_lorentz_stiefel_riemannian_diloco under Release and ASan+UBSan. Post-v0.2.0, extract checkpoint serialization and elastic quorum transport into dedicated internal translation units behind the same public header."
     }
   ]
 }

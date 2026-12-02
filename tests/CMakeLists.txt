@@ -108,10 +108,15 @@ set(TC_BACKEND_INDEPENDENT_TESTS
     test_riemannian_offmanifold
     test_riemannian_adam_parity
     test_lorentz_stiefel_riemannian_diloco
+    test_glc_kv_decode
 )
 foreach(t IN LISTS TC_BACKEND_INDEPENDENT_TESTS)
     add_executable(${t} ${t}.c)
     target_link_libraries(${t} PRIVATE tensorcore ${ACCELERATE_FRAMEWORK})
+    if(TC_ENABLE_CUDA AND t STREQUAL "test_glc_kv_decode")
+        target_link_libraries(${t} PRIVATE CUDA::cudart)
+        target_compile_definitions(${t} PRIVATE TC_ENABLE_CUDA=1)
+    endif()
     target_include_directories(${t} PRIVATE ${CMAKE_SOURCE_DIR}/include)
     add_test(NAME ${t} COMMAND ${t})
     set_tests_properties(${t} PROPERTIES TIMEOUT 60)

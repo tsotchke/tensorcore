@@ -10,6 +10,7 @@
 #include "tensorcore/capabilities.h"
 #include "tensorcore/attention.h"
 #include "tensorcore/attention_decode.h"
+#include "tensorcore/glc_kv_decode.h"
 #include "tensorcore/training.h"
 #include "tensorcore/conv.h"
 #include "tensorcore/transport_auth.h"

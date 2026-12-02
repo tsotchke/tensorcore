@@ -433,19 +433,23 @@ set(TC_COMMON_SOURCES
     lib/ops/riemannian_adam_cpu.cpp
     lib/ops/sparse_gemm_cpu.cpp
     lib/ops/attention_decode_ref.c
+    lib/ops/glc_kv_decode_cpu.c
 )
 # The bitwise CPU reference must keep every binary32 operation as written:
 # no fast math, no a*b+c contraction (clang contracts by default on arm64).
 if(MSVC)
-    set_source_files_properties(lib/ops/attention_decode_ref.c PROPERTIES
+    set_source_files_properties(lib/ops/attention_decode_ref.c lib/ops/glc_kv_decode_cpu.c PROPERTIES
         COMPILE_OPTIONS "/fp:strict")
 else()
-    set_source_files_properties(lib/ops/attention_decode_ref.c PROPERTIES
+    set_source_files_properties(lib/ops/attention_decode_ref.c lib/ops/glc_kv_decode_cpu.c PROPERTIES
         COMPILE_OPTIONS "-fno-fast-math;-ffp-contract=off")
 endif()
 if(TC_ENABLE_CUDA)
     list(APPEND TC_COMMON_SOURCES lib/cuda/training.cu)
     list(APPEND TC_COMMON_SOURCES lib/cuda/riemannian_adam.cu)
+    list(APPEND TC_COMMON_SOURCES lib/cuda/glc_kv_decode.cu)
+    set_source_files_properties(lib/cuda/glc_kv_decode.cu PROPERTIES
+        COMPILE_OPTIONS "$<$<COMPILE_LANGUAGE:CUDA>:--fmad=false;--prec-div=true;--prec-sqrt=true>")
     # cuSPARSELt: probe for the header; if found, enable the 2:4 sparse
     # tensor-core GEMM path. Otherwise the weak-symbol dense fallback in
     # lib/ops/sparse_gemm_cpu.cpp keeps tc_sparse_24_gemm correct (just

@@ -286,6 +286,32 @@ extern "C" {
         config_abi_version: u32,
         out: *mut *mut c_void,
     ) -> c_int;
+    pub fn tc_glc_kv_vec_payload_bytes(fmt: c_int, dim: size_t) -> size_t;
+    pub fn tc_glc_kv_decode_workspace_bytes(desc: *const c_void) -> size_t;
+    pub fn tc_glc_kv_decode_splitk(
+        desc: *const c_void,
+        q_f32: *const f32,
+        pages: *const c_void,
+        block_table: *const i32,
+        row_seq: *const i32,
+        ctx_lens: *const i32,
+        q_norm_weight: *const f32,
+        k_norm_weight: *const f32,
+        gate_f32: *const f32,
+        workspace: *mut f32,
+        out_f32: *mut f32,
+        cuda_stream: *mut c_void,
+        on_device: c_int,
+    ) -> c_int;
+    pub fn tc_glc_kv_compact_page(
+        src_page: *const c_void,
+        dst_page: *mut c_void,
+        dst_fmt_k_rope: c_int,
+        dst_fmt_k_nope: c_int,
+        dst_fmt_v: c_int,
+        cuda_stream: *mut c_void,
+        on_device: c_int,
+    ) -> c_int;
     pub fn tc_diloco_finalize(diloco: *mut c_void) -> c_int;
     pub fn tc_diloco_add_parameter(
         diloco: *mut c_void,

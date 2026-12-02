@@ -117,9 +117,32 @@ typedef struct {        /* one physical layout of a data_t */
     uint8_t* V;
 } layout_t;
 
-static uint16_t f16_bits_of(float x) {   /* RNE via the host's binary16 */
-    __fp16 h = (__fp16)x;
-    uint16_t b; memcpy(&b, &h, 2); return b;
+static uint16_t f16_bits_of(float x) {   /* portable IEEE-754 binary16 RNE */
+    uint32_t u;
+    memcpy(&u, &x, sizeof(u));
+    uint16_t sign = (uint16_t)((u >> 16) & 0x8000u);
+    uint32_t exp = (u >> 23) & 0xFFu;
+    uint32_t frac = u & 0x7FFFFFu;
+    if (exp == 0xFFu) {
+        if (frac != 0u) return (uint16_t)(sign | 0x7E00u | (frac >> 13));
+        return (uint16_t)(sign | 0x7C00u);
+    }
+    int32_t new_exp = (int32_t)exp - 127 + 15;
+    if (new_exp >= 31) return (uint16_t)(sign | 0x7C00u);
+    if (new_exp <= 0) {
+        if (new_exp < -10) return sign;
+        uint32_t mant = frac | 0x800000u;
+        int shift = 14 - new_exp;
+        uint32_t half = 1u << (shift - 1);
+        uint32_t rem = mant & ((1u << shift) - 1u);
+        uint32_t res = mant >> shift;
+        if (rem > half || (rem == half && (res & 1u))) res++;
+        return (uint16_t)(sign | res);
+    }
+    uint32_t rem = frac & 0x1FFFu;
+    uint32_t res = ((uint32_t)new_exp << 10) | (frac >> 13);
+    if (rem > 0x1000u || (rem == 0x1000u && (res & 1u))) res++;
+    return (uint16_t)(sign | res);
 }
 
 static void gen_row(uint8_t* row, int D, tc_kv_format_t fmt, int regime, int is_v, int j, int bf16exact) {
