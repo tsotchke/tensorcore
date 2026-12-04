@@ -15,6 +15,12 @@ are the entry points; everything below goes deeper.
 - **[glc_kv_decode.md](glc_kv_decode.md)** — GLC-UNI1 mixed-precision paged
   Split-K decode attention (`FP32`/`Q8_0`/`TQ4`/`TQ3`/`TQ2P5`) and async
   in-VRAM GPU page compaction.
+- **[webgpu.md](webgpu.md)** — WebGPU WGSL compute backend (`bindings/webgpu/`,
+  `@tsotchke/tensorcore-webgpu`), 5 compute shaders, buffer pooling, and
+  real-GPU Chrome Dawn/Metal verification.
+- **[eshkol_integration.md](eshkol_integration.md)** — complete Eshkol `v1.4.0`
+  ABI integration (`tc_eshkol_*` + `eshkol_tc_*` runtime capabilities, DiLoCo
+  v2 projections, `buffer_from_ptr`, and `attention_forward_ex`).
 - **[riemannian_and_quantum.md](riemannian_and_quantum.md)** — Riemannian
   manifolds (Poincaré, Lorentz, Sphere, Stiefel, Torus, Product), Lie groups
   ($SO(3)$, $SU(2)$), Riemannian Adam, and quantum primitives.

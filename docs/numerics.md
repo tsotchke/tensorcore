@@ -194,6 +194,18 @@ The fallback path (e.g. bf16 on Apple7..8 routed through fp32) is
 deterministic and reproducible across all M-series — the cast pattern is
 fixed.
 
+## Riemannian Geometry, Lie Groups, and Open Quantum Contracts (`v0.2.0`)
+
+`tests/test_stress_adversarial.c` (79 checks) and `tests/test_fuzz_differential.c` (2,223 differential checks at `TC_FUZZ_SCALE=3`) enforce exact mathematical and physical invariants beyond standard tensor tolerances:
+
+| Domain | Invariant Enforced | Implementation Guarantee |
+|---|---|---|
+| **Poincaré Ball (`lib/ops/poincare_cpu.cpp`)** | `log_map(x, x) = 0`, `exp_map(x, log_map(x, y)) = y`, `||x ⊕ y|| < 1/√c` near `0.999 R` | `mobius_add_row` promotes inner products and numerator/denominator arithmetic to `double`, eliminating FP32 boundary cancellation. |
+| **Lorentz Hyperboloid (`lib/ops/lorentz_cpu.cpp`)** | `⟨x, x⟩_L = -1/c`, `⟨x, v⟩_L = 0`, finite outputs under extreme boosts (`||v|| ~ 180`) and 2,000-step walks | `tc_lorentz_minkowski`, `tc_lorentz_project`, `tc_lorentz_tangent_project`, and `tc_lorentz_exp` compute in `double` with `kMaxTheta = 20.0` / `kMaxSpatial = 1e12` rescaling-before-cast and non-finite sanitization. |
+| **Lie Groups (`lib/ops/lie_groups_cpu.cpp`)** | `exp(log(R)) = R` and `exp(log(U)) = U` continuously through `θ = π` | `tc_so3_log` extracts the rotation axis from the largest diagonal of `(R + I)/2` near `θ = π`; `tc_su2_log` uses `atan2(s, ct)` with explicit `-I` branch handling. |
+| **Open Quantum Systems (`lib/ops/density_matrix_cpu.cpp`)** | Hermiticity (`ρ = ρ†`), unit trace (`Tr(ρ) = 1`), positive semi-definiteness (`λ_min(ρ) ≥ 0`), and `purity ≤ 1` for all `dt > 0` | `tc_dmstate_lindblad_step` applies an exact CPTP 2-operator Kraus channel (`K_1 = √dt · L`, `K_0 = √(I - dt L†L)` via closed-form `2×2` Hermitian square root with adaptive substepping so `dt_sub · ||L||_F^2 ≤ 0.1`). |
+| **Adversarial Differential Fuzzing (`tests/test_fuzz_differential.c`)** | GPU vs. FP64 CPU parity across prime/ragged/skinny shapes, all transpose combos, extreme logits (`±30`), constant rows, and ASan+UBSan cleanliness | Seeded SplitMix64 PRNG (`TC_FUZZ_SEED`, `TC_FUZZ_SCALE`) covering GEMM, FlashAttention-2 fwd+bwd, Q4_0/Q8_0 GEMV, training ops, Conv2D adjoint identities, Sparse 2:4, Quantum gates/Trotter/QGT, Geodesics, and SU(2) Holonomy. |
+
 ## See also
 
 - [dtypes.md](dtypes.md) — every dtype's storage, range, and accumulation

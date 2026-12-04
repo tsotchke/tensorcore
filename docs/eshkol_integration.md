@@ -1,154 +1,65 @@
-# Integrating tensorcore into Eshkol
+# Integrating tensorcore into Eshkol (`v1.4.0`)
 
-`tensorcore` exposes a C ABI (`include/tensorcore/tensorcore.h`). Eshkol-side
-access happens through `eshkol/tensorcore.esk`, which declares `__tc-*` names
-with Eshkol's `extern` form and maps them to the `tc_eshkol_*` helpers in
-`include/tensorcore/eshkol_bridge.h`.
+`tensorcore` exposes a C11 ABI (`include/tensorcore/tensorcore.h`, `324` exported symbols) paired with a flat Eshkol FFI bridge (`include/tensorcore/eshkol_bridge.h`, `lib/c_api/eshkol_bridge.c`, and `eshkol/tensorcore.esk`) aligned with **Eshkol `v1.4.0`**.
 
-**Status:** the bridge is runtime-proven. The smoke compiles and runs
-`eshkol/hello_tensorcore.esk` plus `eshkol/tensorcore_bridge_smoke.esk`
-against `libtensorcore`, with passing evidence on the portable CPU backend.
+**Status:** Runtime-proven on both **Apple Silicon Metal** (`Apple8` M2 Ultra & `Apple10` M5 Pro) and **portable CPU**. Live native JIT execution via `eshkol-run -L /usr/local/lib -l tensorcore -r` verifies runtime capabilities v1 discovery, DiLoCo v2 capability projections, buffer allocation/sizing, FP32 GEMM, and extended FlashAttention-2 (`GQA + causal + sliding window`).
 
-## What the bridge does
+## Canonical Eshkol `v1.4.0` Adapter vs. Compatibility Bridge
 
-The bridge declares Eshkol-visible builtins that thunk into flat C helpers:
+Eshkol `v1.4.0` owns its compiler-side `eshkol_tc_*` adapter (`inc/eshkol/tensorcore_adapter.h`, `lib/bridge/tensorcore_adapter.cpp`) linking against `tensorcore::tensorcore_shared` and `tensorcore/capabilities.h`. TensorCore's `tc_eshkol_*` surface in `include/tensorcore/eshkol_bridge.h` and `eshkol/tensorcore.esk` provides 1:1 parity with the `v1.4.0` surface for direct `-ltensorcore` linking and compatibility through Eshkol `1.4.x`.
 
-| Eshkol builtin             | C entry point                  |
-|----------------------------|--------------------------------|
-| `__tc-init`                | `tc_eshkol_init`               |
-| `__tc-shutdown`            | `tc_eshkol_shutdown`           |
-| `__tc-device-*`            | `tc_eshkol_device_*`           |
-| `__tc-buffer-alloc`        | `tc_eshkol_buffer_alloc`       |
-| `__tc-buffer-free`         | `tc_eshkol_buffer_free`        |
-| `__tc-buffer-map`          | `tc_eshkol_buffer_map`         |
-| `__tc-gemm`                | `tc_eshkol_gemm`               |
-| `__tc-attention-forward`   | `tc_eshkol_attention_forward`  |
-| `__tc-last-backend`        | `tc_eshkol_last_backend_code`  |
-| `__tc-last-backend-name`   | `tc_eshkol_last_backend`       |
-| `__tc-version`             | `tc_eshkol_version`            |
-| `__tc-status-string`       | `tc_eshkol_status_string`      |
+## Eshkol `v1.4.0` Surface (`eshkol/tensorcore.esk`)
 
-Opaque handles (`tc_context*`, `tc_buffer*`, `tc_stream*`) cross the FFI as
-boxed pointers. `tc_buffer_map` exposes the unified-memory pointer so Eshkol
-vectors can be constructed without copy.
+| Eshkol Export | C Bridge Symbol (`tc_eshkol_*`) | Purpose |
+|---|---|---|
+| `tc-adapter-available?` / `tc-adapter-status` / `tc-last-status` | `tc_eshkol_adapter_available`, `tc_eshkol_adapter_status`, `tc_eshkol_last_status` | Adapter health & thread-local last status |
+| `tc-runtime-capabilities-abi-version` / `tc-runtime-capabilities-status` / `tc-runtime-capabilities` | `tc_eshkol_runtime_capabilities_*`, `tc_eshkol_{known,available}_capability_mask`, `tc_eshkol_{compiled,available}_backend_mask` | Versioned v1 runtime capability & backend discovery |
+| `tc-supports-diloco?` / `tc-supports-diloco-capability-query?` / `tc-supports-diloco-state-abi-v2?` | `tc_eshkol_supports_diloco`, `tc_eshkol_supports_diloco_capability_query`, `tc_eshkol_supports_diloco_state_abi_v2` | Eshkol `v1.4.0` DiLoCo v2 capability projections |
+| `tc-init` / `tc-shutdown` / `tc-device-info` / `tc-device-name` | `tc_eshkol_init`, `tc_eshkol_shutdown`, `tc_eshkol_device_*` | Context lifecycle & Apple/CUDA/CPU device inspection |
+| `tc-buffer-alloc` / `tc-buffer-from-ptr` / `tc-buffer-free` / `tc-buffer-map` / `tc-buffer-size` | `tc_eshkol_buffer_alloc`, `tc_eshkol_buffer_from_ptr`, `tc_eshkol_buffer_free`, `tc_eshkol_buffer_map`, `tc_eshkol_buffer_size` | Unified-memory buffer management & zero-copy external views |
+| `tc-dtype-code` (`'f16`, `'bf16`, `'f32`, `'i8`, `'i32`) | `tc_eshkol_dtype_{f16,bf16,f32,i8,i32}` | Dynamic dtype enum accessors compiled from `tensorcore/dtype.h` |
+| `tc-gemm`, `tc-gemm-fp16`, `tc-gemm-fp32`, `tc-gemm-bf16` | `tc_eshkol_gemm` | Row-major `alpha * op(A) @ op(B) + beta * C` |
+| `tc-attention-forward`, `tc-attention-forward-ex` | `tc_eshkol_attention_forward`, `tc_eshkol_attention_forward_ex` | FlashAttention-2 (explicit dtype, GQA/MQA `kv_heads`, causal, sliding window, ALiBi) |
+| `tc-last-backend` / `tc-last-backend-name` / `tc-version` / `tc-status-string` | `tc_eshkol_last_backend_code`, `tc_eshkol_last_backend`, `tc_eshkol_version`, `tc_eshkol_status_string` | Backend diagnostics & status formatting |
 
-## How the bridge is integrated
+Additional domain-specific Eshkol modules live in `eshkol/`:
+`poincare.esk`, `lorentz.esk`, `sphere.esk`, `product_manifold.esk`, `riemannian_adam.esk`, `phase_attention.esk`, `quantum_gates.esk`, `sparse_gemm.esk`, `remote_tensor.esk`, and `lorentz_diloco_verifier.esk`.
 
-Build tensorcore and put `eshkol/tensorcore.esk` on `ESHKOL_PATH`:
+## Quickstart (Installed `/usr/local` SDK)
 
 ```sh
-cmake --build build-portable-cpu-current --target tensorcore tensorcore_shared
-export ESHKOL_PATH=~/Desktop/tensorcore/eshkol
+# 1. Build and install TensorCore (libtensorcore.dylib + tensorcore.metallib + headers)
+cmake -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j
+cmake --install build --prefix /usr/local
+
+# 2. Run an Eshkol program directly against libtensorcore on GPU
+DYLD_LIBRARY_PATH=/usr/local/lib eshkol-run \
+  -I ./eshkol \
+  -L /usr/local/lib -l tensorcore \
+  -r ./eshkol/hello_tensorcore.esk
 ```
 
-Then compile/link Eshkol sources with `-ltensorcore`:
+To build Eshkol itself with its canonical `eshkol_tc_*` adapter enabled against TensorCore:
 
 ```sh
-eshkol-run -I ~/Desktop/tensorcore/eshkol \
-  --lib-path ~/Desktop/tensorcore/build-portable-cpu-current \
-  --lib tensorcore \
-  ~/Desktop/tensorcore/eshkol/hello_tensorcore.esk
+cmake -S /path/to/eshkol -B build-eshkol \
+  -DESHKOL_TENSORCORE_ENABLED=ON \
+  -DCMAKE_PREFIX_PATH=/usr/local
+cmake --build build-eshkol -j
 ```
 
-`eshkol/bridge/tensorcore_codegen.cpp` remains as an optional raw C ABI
-declaration file for compiler-side integrations, but the runtime-proven path is
-the checked-in Scheme `extern` bridge.
+## Calling Convention
 
-## Calling convention
+- Opaque handles (`tc_context*`, `tc_buffer*`) cross the FFI as boxed pointers (`ptr`).
+- Status codes return as `i32` (`0` = `TC_OK`), with the most recent status recorded in thread-local `tc_eshkol_last_status()`.
+- `tc_eshkol_buffer_map` returns a CPU-addressable pointer with zero copy on Apple Silicon unified memory.
+- `tc_eshkol_buffer_from_ptr` wraps externally owned page-aligned storage without taking ownership (`tc_eshkol_buffer_free` releases only the wrapper).
+- All `tc_eshkol_*` exports are listed in `cmake/tensorcore.exports` and mirrored 1:1 in `python/tensorcore/__init__.py` (enforced by ICC's `INV-public-export-python-keyspace` invariant).
 
-The Eshkol-side calling convention keeps the public tensorcore ABI intact while
-flattening the pieces that are awkward for Eshkol's scalar/pointer FFI:
+## See Also
 
-- Opaque handles cross as boxed pointers (Eshkol type `(Pointer Void)`).
-- Status codes return as fixnums; the smoke only prints success markers when
-  required calls return `TC_OK`.
-- Diagnostics expose the canonical C ABI device name, backend name, version,
-  and status renderer through pointer-returning wrappers because this bridge
-  intentionally stays within Eshkol's flat pointer/scalar FFI.
-- Buffer maps return host-addressable `(Pointer UInt8)` so Eshkol
-  vectors are constructed in-place without copy.
-- GEMM and attention descriptors are built inside the `tc_eshkol_*` C helpers,
-  so Eshkol callers pass scalar shape/dtype fields directly.
-
-The `.esk` files in this directory (`tensorcore.esk`, `hello_tensorcore.esk`)
-describe the intended Eshkol-side interface and a sample program.
-
-`scripts/run_eshkol_tensorcore_bridge_smoke.py` records the current runtime
-state in `build/eshkol_tensorcore_bridge_evidence.json`. It selects
-`build-portable-cpu-current` by default when that build exists, which gives
-backend-independent runtime evidence; pass `--build-dir build` when you need
-to validate the local Metal path. On a Metal build where the host exposes no usable Metal
-device, the artifact stays `status=blocked` with `skipped_no_gpu` runtime
-checks instead of reporting a bridge failure. The runner normalizes expected
-no-GPU command tails in that blocked artifact, while retaining hashes, so
-generic readiness scanners do not mistake the skip for a bridge failure.
-
-## Compile evidence
-
-`eshkol/bridge/COMPILE-EVIDENCE.txt` and
-`eshkol/bridge/tensorcore_codegen.compile-verified.txt` are the snapshots
-of "this builds clean at this checkpoint." Update on every bridge
-surface change.
-
-The full symbol list at the current checkpoint lives in
-`eshkol/bridge/tensorcore_codegen.symbols.txt`.
-
-## Backend selection
-
-The bridge is linked against whichever tensorcore build directory is passed to
-`eshkol-run`. Use `build-portable-cpu-current` for deterministic CI and local
-runtime evidence. Use the default Metal build when validating Apple GPU
-dispatch; on hosts without an initialized Metal device, the smoke records a
-runtime failure instead of printing success markers.
-
-## v0.4 — consolidation
-
-[ROADMAP.md](../ROADMAP.md) §v0.4 moves the three Metal backends in
-`eshkol-platform`, `quantum_geometric_tensor`, and `semiclassical_qllm`
-onto tensorcore. The consequences:
-
-- `eshkol-platform/lib/backend/tensor_*_codegen.cpp` emits `tc_gemm` /
-  `tc_attention_forward` instead of bespoke `gpu_memory.mm` dispatch.
-- `quantum_geometric_tensor/src/metal/` (45+ kernels) becomes a thin
-  adapter layer over the tensorcore kernel surface.
-- `semiclassical_qllm/src/backend/backend_metal.m` becomes a similar
-  adapter.
-- The SF64 / Ozaki-II / FP24 / FP53 precision modes move from
-  `eshkol-platform/lib/backend/gpu/gpu_memory.mm` into tensorcore as
-  `TC_DTYPE_SF64` / `TC_DTYPE_DF64` / `TC_DTYPE_FP24` / `TC_DTYPE_FP53`
-  paths.
-
-After v0.4: **one Metal kernel layer across the entire ecosystem.**
-
-## v0.2 surface additions
-
-v0.1 covers GEMM + attention + lifecycle. v0.2 widens the bridge to the
-training kernels, conv, quantized, and GGUF surfaces. The naming pattern keeps
-the same split: `__tc-*` names in Eshkol, `tc_eshkol_*` helpers in C, and those
-helpers call the canonical `tc_*` ABI:
-
-```
-__tc-rmsnorm-forward  →  tc_eshkol_rmsnorm_forward  →  tc_rmsnorm_forward
-__tc-rope-forward     →  tc_eshkol_rope_forward     →  tc_rope_forward
-__tc-adamw-step       →  tc_eshkol_adamw_step       →  tc_adamw_step
-__tc-conv2d-forward   →  tc_eshkol_conv2d_forward   →  tc_conv2d_forward
-__tc-gemv-quantized   →  tc_eshkol_gemv_quantized   →  tc_gemv_quantized
-__tc-gguf-open        →  tc_eshkol_gguf_open        →  tc_gguf_open
-__tc-gguf-load-supported-tensors
-                      →  tc_eshkol_gguf_load_supported_tensors
-                      →  tc_gguf_load_supported_tensors
-```
-
-The v0.2 work is adding the extra C shims plus Eshkol `extern` declarations and
-smoke coverage.
-
-## See also
-
-- [api_reference.md](api_reference.md) — full C ABI surface the bridge
-  wraps.
-- [architecture.md](architecture.md) — internal layering of the C side
-  the FFI is fronting.
-- [ROADMAP.md](../ROADMAP.md) §v0.4 — the consolidation plan.
-- [../eshkol/bridge/INTEGRATION.md](../eshkol/bridge/INTEGRATION.md) —
-  drop-in step-by-step bridge integration with file paths and verification
-  commands, kept inside the bridge checkout so it travels with the file.
+- [api_reference.md](api_reference.md) — full C ABI surface (`324` symbols across `39` headers).
+- [webgpu.md](webgpu.md) — WebGPU WGSL compute backend (`bindings/webgpu/`).
+- [architecture.md](architecture.md) — internal dispatch, pipeline cache, buffer pool, and fallback ladder.
+- [releases/0.2.0.md](releases/0.2.0.md) — `v0.2.0` hardware qualification and ecosystem receipts.

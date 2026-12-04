@@ -1,8 +1,25 @@
 # Changelog
 
-## [0.2.0] — 2026-12-01
+## [0.2.0] — 2026-12-02
 
-### Apple Silicon (`Apple8` / M2 Ultra) Kernel Optimization
+### Adversarial Stress, Differential Fuzzing & Math/Physics Hardening
+- **Adversarial Math/Physics Stress Suite (`tests/test_stress_adversarial.c`, 79/79 PASS):** Fixed 18 boundary, singularity, and non-physical failures uncovered under extreme stress:
+  - **Poincaré Ball (`lib/ops/poincare_cpu.cpp`):** Promoted `mobius_add_row` inner products and numerator/denominator arithmetic to `double`, eliminating `2.5e5×` FP32 cancellation near `0.999 R`.
+  - **Lorentz Hyperboloid (`lib/ops/lorentz_cpu.cpp`):** Upgraded `tc_lorentz_minkowski`, `tc_lorentz_project`, `tc_lorentz_tangent_project`, and `tc_lorentz_exp` to `double` with `kMaxTheta = 20.0` / `kMaxSpatial = 1e12` rescaling-before-cast and non-finite sanitization, eliminating `Inf`/`NaN` on extreme boosts (`||v|| ~ 180`) and 2,000-step walks.
+  - **Lie Groups (`lib/ops/lie_groups_cpu.cpp`):** Fixed `θ → π` `0/0` log singularities in both `tc_so3_log` (largest-diagonal `(R+I)/2` axis extraction) and `tc_su2_log` (`atan2(s, ct)` + `-I` branch).
+  - **Open Quantum Systems (`lib/ops/density_matrix_cpu.cpp`):** Replaced non-CPTP Euler Lindblad stepping (which produced negative eigenvalues `-0.96` and purity `2.92 > 1.0`) with an exact CPTP 2-operator Kraus channel (`K_1 = √dt · L`, `K_0 = √(I - dt L†L)` via exact `2×2` Hermitian square root + adaptive substepping).
+- **Adversarial Differential Fuzz Suite (`tests/test_fuzz_differential.c`, 2,223/2,223 PASS at `TC_FUZZ_SCALE=3`):** Seeded SplitMix64 differential fuzzer comparing GPU kernels against FP64 CPU references across GEMM (`F32`/`F16`/`BF16`, `NN`/`NT`/`TN`/`TT`, prime/ragged/skinny shapes, `alpha`/`beta`), FlashAttention-2 fwd+bwd (causal, GQA, sliding window, ALiBi), `Q4_0`/`Q8_0` GEMV, fused RMSNorm+QGEMV, training ops, Conv2D fwd+bwd adjoint identities, Sparse 2:4, Quantum gates/Trotter/QGT, Geodesics, and SU(2) Holonomy. Passes cleanly under **ASan + UBSan** (`0` findings).
+- **Hot-Path Allocation Elimination:** Rewrote `tc_dmstate_apply_1q_unitary` completely in-place with contiguous row-major inner loops and moved scratch workspaces in `density_matrix_cpu.cpp`, `metric_cpu.cpp`, and `geodesic_cpu.cpp` to `thread_local` buffers.
+
+### WebGPU Compute Backend (`bindings/webgpu/`)
+- Added `@tsotchke/tensorcore-webgpu` with 5 production WGSL compute shaders (`gemm.wgsl` 64×64 tiled shared-memory `NN`/`NT`/`TN`/`TT`, `flash_attention.wgsl` online softmax + causal/GQA/window/ALiBi, `norm_and_act.wgsl` RMSNorm/LayerNorm/Softmax/SwiGLU/RoPE/AdamW, `quantized_gemv.wgsl` GGML `Q4_0`/`Q8_0`, `geometry_and_quantum.wgsl` Poincaré + Quantum 1q gate), ES-module + TypeScript runtime with `GPUBufferPool` and FP64 CPU fallback, verified on real Apple M2 Ultra GPU via Chrome Dawn/Metal (**15/15 PASS**) and Node/Bun (**39/39 PASS**).
+
+### Eshkol `v1.4.0` ABI & Ecosystem Integration
+- Upgraded `include/tensorcore/eshkol_bridge.h`, `lib/c_api/eshkol_bridge.c`, `eshkol/tensorcore.esk`, `cmake/tensorcore.exports`, and `python/tensorcore/__init__.py` (bringing public exports to **324/324** with strict ICC `INV-public-export-python-keyspace` parity) to cover the full **Eshkol `v1.4.0`** surface: v1 runtime capabilities discovery, DiLoCo v2 projections (`tc_eshkol_supports_diloco*`), zero-copy `tc_eshkol_buffer_from_ptr`, `tc_eshkol_buffer_size`, dynamic dtype accessors (`f16`/`bf16`/`f32`/`i8`/`i32`), and `tc_eshkol_attention_forward_ex` (explicit dtype, GQA, causal, sliding window, ALiBi).
+- Verified live integration with **Eshkol** (`eshkol-run -L /usr/local/lib -l tensorcore -r`), **Moonlab** (`test_tensorcore_bridge`, 30/30 PASS), and **QGTL** (`test_tensorcore_diloco_adapter_recovery`, 38 ms SIGKILL checkpoint recovery PASS).
+
+### Apple Silicon (`Apple8` / M2 Ultra & `Apple10` / M5 Pro) Kernel Optimization
+- **Metal 4 `mpp::tensor_ops` Transpose Support (`kernels/metal/tensorops_gemm.metal`, `lib/tensorops/tensorops_m5.mm`):** Added full `NN`/`NT`/`TN`/`TT` transpose support via function constants (`g_tc4_trans_a`, `g_tc4_trans_b`), reaching **25.46 TFLOPS** BF16 (`NT`) and **25.33 TFLOPS** FP16 (`NT`) on Apple M5 Pro.
 - **FP16 GEMM (`kernels/metal/gemm_async.metal`, `lib/ops/gemm.mm`):** Added 8.0 KB `BK=16` double-buffered overlapped async DMA (`tc_gemm_f16_f32_async_db`, 4 TG/core, 1 barrier/K-block) auto-selected for `>= 3072×3072`, reaching **21.22 TFLOPS (`6.48 ms`) at `4096³`** on M2 Ultra — beating Apple MPS FP32 (`20.66 TFLOPS / 6.65 ms`).
 - **FlashAttention-2 Forward (`flash_attention.metal`, `flash_attention_d128.metal`):** Held `Q` permanently in registers (`q_frag[8]` / `q_frag[16]`), pipelined `sK`/`sV` dual-DMA loads, added in-register `diag(alpha)` rescale, branchless interior softmax fast path, sliding-window tile pruning, and last-tile zero-padding mask fix. Speedups on M2 Ultra (`H=32, S=4096, causal`): **`D=64`: `19.7 ms → 7.23 ms` (`2.73×`)**, **`D=128`: `41.0 ms → 12.87 ms` (`3.19×`)**.
 - **FlashAttention-2 Backward (`flash_attention_backward.metal`, `flash_attention_backward_d128.metal`):** Eliminated `sO` via 128-thread `half2`/`half4` `simd_sum` `D_i` reductions, aliased `sdP` onto `sS`, vectorized `half4` loads, switched to hardware `exp2`, and tightened `simdgroup_barrier` epilogues.

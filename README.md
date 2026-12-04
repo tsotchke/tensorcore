@@ -2,7 +2,7 @@
 
 **A cross-platform tensor, geometric, and distributed runtime, with Apple Metal, NVIDIA CUDA, and portable CPU backends at ABI parity.**
 
-`tensorcore` exposes one C11 ABI (`39` public headers, `304` exported symbols) across **Apple Metal**, **NVIDIA CUDA (`sm_80` / `sm_86` / `sm_90` / `sm_120`)**, **portable Linux / macOS / Windows CPU**, and **experimental AMD ROCm/HIP**, from a single library binary. Six language bindings use that ABI, covering **C/C++, Python, PyTorch, Rust, SwiftPM, and WebAssembly**.
+`tensorcore` exposes one C11 ABI (`39` public headers, `324` exported symbols) across **Apple Metal**, **NVIDIA CUDA (`sm_80` / `sm_86` / `sm_90` / `sm_120`)**, **WebGPU (WGSL compute)**, **portable Linux / macOS / Windows CPU**, and **experimental AMD ROCm/HIP**, from a single library binary. Seven language/runtime bindings use that ABI, covering **C/C++, Python, PyTorch, Rust, SwiftPM, WebAssembly, and WebGPU**, plus a full **Eshkol `v1.4.0`** FFI bridge.
 
 ## Release Status for `v0.2.0`
 
@@ -10,16 +10,17 @@ Each row below records a physical-hardware test run on the `v0.2.0` release tree
 
 | Surface | Hardware Verified | Qualification Receipt |
 |---|---|---|
-| **Apple Metal (`Apple8`)** | Apple M2 Ultra (76-core GPU) | **59/59** Metal Release CTest, **12/12** GPU numerical controls, PyTorch-MPS 3-step parity (`loss rel_rms = 2.66e-5`), clean-HEAD `release_smoke.sh` (`REQUIRE_GPU=1`, 304/304 exports, 0 privacy findings) |
-| **Apple Metal 4 (`Apple10`)** | Apple M5 Pro (16-core GPU, 24 GB, macOS 27.0, SDK 27.2) | **58/58** Metal 4 Release CTest, accepted `Apple10` / `mpp::tensor_ops` runtime receipt (`bf16_sg=yes`, `tensorops_m5=yes`), BF16 GEMM **25.10 TFLOPS** & FP16 **23.66 TFLOPS** (`4096³`, beating Apple MPS FP16 `21.38 TFLOPS`), Metal 4 FlashAttention-2 **8.03 ms (`17.11 TFLOPS`, `2.05×` over `simdgroup_matrix`)**, 7B Q4_0 **81.8 tok/s (`277.5 GB/s`)** |
+| **Apple Metal (`Apple8`)** | Apple M2 Ultra (76-core GPU) | **61/61** Metal Release CTest, **12/12** GPU numerical controls, **79/79** adversarial math/physics stress checks, **2,223/2,223** differential fuzz checks (`TC_FUZZ_SCALE=3`), PyTorch-MPS 3-step parity (`loss rel_rms = 2.66e-5`), clean-HEAD `release_smoke.sh` (`REQUIRE_GPU=1`, 324/324 exports, 0 privacy findings) |
+| **Apple Metal 4 (`Apple10`)** | Apple M5 Pro (16-core GPU, 24 GB, macOS 27.0, SDK 27.2) | **60/60** Metal 4 Release CTest (including `test_stress_adversarial` & `test_fuzz_differential`), accepted `Apple10` / `mpp::tensor_ops` runtime receipt (`bf16_sg=yes`, `tensorops_m5=yes`), BF16 GEMM **25.46 TFLOPS** (`NT`) / **25.10 TFLOPS** (`NN`) & FP16 **25.33 TFLOPS** (`NT`) / **23.66 TFLOPS** (`NN`) (`4096³`, beating Apple MPS FP16 `21.38 TFLOPS`), Metal 4 FlashAttention-2 **8.03 ms (`17.11 TFLOPS`, `2.05×` over `simdgroup_matrix`)**, 7B Q4_0 **81.8 tok/s (`277.5 GB/s`)** |
 | **NVIDIA CUDA (`sm_80`)** | NVIDIA A100-SXM4-40GB (CUDA 12.9) | **45/45** CUDA Release CTest, `test_glc_kv_decode` bitwise M-invariant (`0` differing bits, CPU parity `max_diff = 5.960e-08`, async in-VRAM compaction byte-identical) |
 | **NVIDIA CUDA (`sm_86`)** | NVIDIA GeForce RTX 3090 (CUDA 12.4) | **45/45** CUDA Release CTest, `test_glc_kv_decode` bitwise M-invariant (`0` differing bits, `max_diff = 5.960e-08`, zero CPU bounce) |
 | **NVIDIA CUDA (`sm_90`)** | NVIDIA H100 80GB HBM3 (CUDA 12.9) | **45/45** CUDA Release CTest, `test_glc_kv_decode` bitwise M-invariant (`0` differing bits, `max_diff = 5.960e-08`) |
 | **NVIDIA CUDA (`sm_120`)** | NVIDIA RTX PRO 6000 Blackwell (CUDA 12.9) | **45/45** CUDA Release CTest, `test_glc_kv_decode` bitwise M-invariant (`0` differing bits, `max_diff = 5.960e-08`) |
+| **WebGPU (`WGSL`)** | Apple M2 Ultra via Chrome Dawn/Metal + Node v24 & Bun 1.3 | **15/15** real-GPU differential checks (64×64 tiled GEMM `NN/NT/TN/TT`, FlashAttention-2 causal/GQA/window/ALiBi, RMSNorm, LayerNorm, Softmax, SwiGLU, RoPE, Q4_0/Q8_0 GEMV, Poincaré, Quantum 1q gate) + **39/39** Node/Bun CPU-fallback checks |
 | **Native Windows 11 (`x86_64`)** | Windows 11 MSYS2 UCRT64 (GCC/Ninja) | **41/41** Windows Release CTest (0 failures) |
-| **Portable CPU & Sanitizers** | macOS arm64 / Linux x86_64 | Portable CPU CTest + **40/40** ASan+UBSan CTest (0 sanitizer diagnostics) |
+| **Portable CPU & Sanitizers** | macOS arm64 / Linux x86_64 | Portable CPU CTest + **ASan+UBSan** CTest & fuzz/stress suites (**79/79** + **742/742**, 0 sanitizer diagnostics) |
 | **Distributed DiLoCo v2** | Multi-rank fork & TCP transports | Legacy 32-byte v1 + sized 36-byte v2 ABI (`tc_diloco_init_ex`), packed FP8 E4M3 (`4.0×` against dense FP32) & SignSGD (`31.0×`) wire transport, elastic dropout-tolerant quorum, Euclidean & Lorentz outer Adam |
-| **Language Bindings** | macOS / Linux / Windows / Browser | Python ctypes + PyTorch autograd (`bmm`/`addmm`/`baddbmm`), Rust `tensorcore-rs 0.2.0` (**15/15 + doc**), SwiftPM (**12/12**), WebAssembly (**10/10**), CMake & `pkg-config` |
+| **Ecosystem & Bindings** | macOS / Linux / Windows / Browser | Python ctypes + PyTorch autograd (`bmm`/`addmm`/`baddbmm`), Rust `tensorcore-rs 0.2.0` (**15/15 + doc**), SwiftPM (**12/12**), WebAssembly (**10/10**), **WebGPU** (**15/15 GPU + 39/39 CPU**), **Eshkol `v1.4.0`** live JIT GPU smoke, **Moonlab** (`30/30` PASS), **QGTL** SIGKILL checkpoint recovery (`38 ms` PASS) |
 | **Pending External Hardware** | Physical AMD ROCm | Physical AMD ROCm/HIP (`scripts/ci_amd_smoke.sh`) remains unqualified until run on dedicated hardware |
 
 See **[docs/releases/0.2.0.md](docs/releases/0.2.0.md)** for the full release notes and **[CHANGELOG.md](CHANGELOG.md)** for version history.
@@ -49,7 +50,7 @@ See **[docs/releases/0.2.0.md](docs/releases/0.2.0.md)** for the full release no
 
 ## Measured Performance (`v0.2.0` on Apple M2 Ultra)
 
-All Apple Silicon numbers below were measured on **Apple M2 Ultra (76-core GPU, `Apple8`, unified memory)** using the release CMake build (`ctest` 59/59 PASS). Each speedup compares the `v0.2.0` kernel against the pre-`0.2.0` tensorcore kernel on the same shapes and device.
+All Apple Silicon numbers below were measured on **Apple M2 Ultra (76-core GPU, `Apple8`, unified memory)** using the release CMake build (`ctest` 61/61 PASS). Each speedup compares the `v0.2.0` kernel against the pre-`0.2.0` tensorcore kernel on the same shapes and device.
 
 | Component | Implementation | Measured Result |
 |---|---|---|
