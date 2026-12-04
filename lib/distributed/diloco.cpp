@@ -146,8 +146,13 @@ inline uint16_t f32_to_f16_bits(float x) {
     if (exp >= 31) {
         return (uint16_t)(sign | 0x7C00u | (mant ? 0x200u : 0u));
     }
-    const uint32_t round = (mant >> 12) & 1u;
-    return (uint16_t)(sign | ((uint32_t)exp << 10) | ((mant >> 13) + round));
+    uint32_t frac = (mant >> 13) + ((mant >> 12) & 1u);
+    if (frac >= 0x400u) {
+        frac = 0;
+        ++exp;
+        if (exp >= 31) return (uint16_t)(sign | 0x7C00u);
+    }
+    return (uint16_t)(sign | ((uint32_t)exp << 10) | frac);
 }
 
 inline float f16_to_f32_bits(uint16_t h) {

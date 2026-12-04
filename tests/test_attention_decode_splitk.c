@@ -38,7 +38,9 @@
  *                      threadgroup; results must not change
  */
 #include <math.h>
+#if !defined(_WIN32)
 #include <pthread.h>
+#endif
 #include "../lib/ops/attention_decode_internal.h"
 #include <stdint.h>
 #include <stdio.h>
@@ -379,7 +381,15 @@ static void* ref_thread(void* a) {
 }
 static void run_ref_rows(const data_t* d, const layout_t* l, void* out /* [Mmax][Hq][D] */) {
     const int Mmax = d->c.Mmax, n = d->c.Hq * d->c.D;
-    pthread_t th[64]; refjob_t jobs[64];
+    refjob_t jobs[64];
+#if defined(_WIN32)
+    for (int r = 0; r < Mmax; ++r) {
+        jobs[r] = (refjob_t){d, l, r, (uint8_t*)out + (size_t)r * n * d->oesz, TC_OK};
+        ref_thread(&jobs[r]);
+        if (jobs[r].st != TC_OK) { fprintf(stderr, "ref failed: %s\n", tc_status_string(jobs[r].st)); exit(2); }
+    }
+#else
+    pthread_t th[64];
     for (int r = 0; r < Mmax; ++r) {
         jobs[r] = (refjob_t){d, l, r, (uint8_t*)out + (size_t)r * n * d->oesz, TC_OK};
         pthread_create(&th[r], NULL, ref_thread, &jobs[r]);
@@ -388,6 +398,7 @@ static void run_ref_rows(const data_t* d, const layout_t* l, void* out /* [Mmax]
         pthread_join(th[r], NULL);
         if (jobs[r].st != TC_OK) { fprintf(stderr, "ref failed: %s\n", tc_status_string(jobs[r].st)); exit(2); }
     }
+#endif
 }
 
 /* ------------------------------------------------------ FP64 reference */

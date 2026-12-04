@@ -178,7 +178,13 @@ extern "C" tc_status_t tc_dist_ring_local_allreduce_ex(tc_ring_state* st,
                         return (uint16_t)(sign | ((m >> sh) + ((m >> (sh - 1)) & 1)));
                     }
                     if (e >= 31) return (uint16_t)(sign | 0x7C00);
-                    return (uint16_t)(sign | (e << 10) | ((m >> 13) + ((m >> 12) & 1)));
+                    uint32_t frac = (m >> 13) + ((m >> 12) & 1u);
+                    if (frac >= 0x400u) {
+                        frac = 0;
+                        ++e;
+                        if (e >= 31) return (uint16_t)(sign | 0x7C00u);
+                    }
+                    return (uint16_t)(sign | ((uint32_t)e << 10) | frac);
                 };
                 float ds = h2f(d[i]) + h2f(s[i]);
                 d[i] = f2h(ds);
