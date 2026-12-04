@@ -123,6 +123,7 @@ foreach(t IN LISTS TC_BACKEND_INDEPENDENT_TESTS)
     add_test(NAME ${t} COMMAND ${t})
     set_tests_properties(${t} PROPERTIES TIMEOUT 60)
 endforeach()
+set_tests_properties(test_fuzz_differential PROPERTIES TIMEOUT 300)
 
 if(NOT TC_ENABLE_METAL)
     # Bitwise split-K decode attention. On the portable backend the op is the

@@ -1323,19 +1323,17 @@ __global__ void flash_attention_backward_kernel(
         }
         __syncthreads();
 
-        if (!active) {
-            __syncthreads();
-            continue;
-        }
-
-        /* For each Q row in this tile, compute its contribution to my K column. */
+        /* For each Q row in this tile, compute its contribution to my K column.
+         * All 32 lanes of every warp must enter this loop uniformly so the
+         * warp-level __shfl_xor_sync(0xffffffffu, ...) dQ reduction never
+         * deadlocks when Sk is not a multiple of 32. */
         for (int qr = 0; qr < qrows; ++qr) {
             const int q_g = qb + qr;
             const __half* Qrow_s = sQ + (size_t)qr * D;
             const __half* dOrow_s = sdO + (size_t)qr * D;
 
-            /* causal / sliding-window mask */
-            bool masked = false;
+            /* causal / sliding-window mask (inactive lanes are always masked) */
+            bool masked = !active;
             if (causal && k_col > q_g) masked = true;
             if (window_size > 0 && (q_g - k_col) > window_size) masked = true;
 

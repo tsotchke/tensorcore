@@ -14,6 +14,7 @@
  */
 
 #include "tensorcore/density_matrix.h"
+#include <cmath>
 #include <cstring>
 #include <vector>
 
